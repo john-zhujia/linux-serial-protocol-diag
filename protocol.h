@@ -56,5 +56,35 @@ int proto_encode_telemetry(const power_telemetry_t *t,
 /* 电源遥测载荷解码（固定要求输入 6 字节） */
 int proto_decode_telemetry(const uint8_t *payload, uint16_t payload_len,
                            power_telemetry_t *out_t);
+/* ===== D9 新增：增量字节流状态机解析器 ===== */
 
+typedef enum {
+    PROTO_STATE_WAIT_SOF1 = 0,  /* 等待第 1 字节帧头 0xAA */
+    PROTO_STATE_WAIT_SOF2,      /* 等待第 2 字节帧头 0x55 */
+    PROTO_STATE_READ_HEADER,    /* 收集 5 字节固定头：VER/TYPE/SEQ/LEN */
+    PROTO_STATE_READ_PAYLOAD,   /* 收集 LEN 字节载荷 */
+    PROTO_STATE_READ_CRC        /* 收集末尾 2 字节 CRC16 */
+} proto_parser_state_t;
+
+typedef struct {
+    uint64_t valid_frames;      /* 成功解出的好帧总数 */
+    uint64_t garbage_bytes;     /* 帧外丢弃的垃圾字节数 */
+    uint64_t bad_ver_errors;    /* 版本号不对的坏帧数 */
+    uint64_t bad_len_errors;    /* 长度超限 (>256) 的坏帧数 */
+    uint64_t crc_errors;        /* CRC16 校验失败的坏帧数 */
+} proto_parser_stats_t;
+
+typedef struct {
+    proto_parser_state_t state;                    /* 当前状态 */
+    uint8_t              buf[PROTO_MAX_FRAME_LEN]; /* 正在拼装的一帧（下标与协议文档一致） */
+    size_t               pos;                      /* buf 里已经收了多少字节 */
+    uint16_t             payload_len;              /* 本帧载荷长度（从固定头解出） */
+    proto_parser_stats_t stats;                    /* 诊断统计计数 */
+} proto_parser_t;
+
+/* 初始化解析器：重置状态与所有统计计数 */
+void proto_parser_init(proto_parser_t *p);
+
+/* 逐字节喂入解析器：解出 1 个完整合法帧返回 1，未完成/坏帧返回 0，空指针返回 PROTO_ERR_ARG */
+int proto_parser_feed_byte(proto_parser_t *p, uint8_t byte, proto_frame_t *out_frame);
 #endif /* PROTOCOL_H */

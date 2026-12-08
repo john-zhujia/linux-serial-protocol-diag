@@ -122,3 +122,108 @@ int proto_decode_frame(const uint8_t *in_buf, size_t in_len,
 
     return PROTO_OK;
 }
+
+void proto_parser_init(proto_parser_t *p)
+{
+    if (p == NULL) {
+        return;
+    }
+    memset(p, 0, sizeof(*p));
+    p->state = PROTO_STATE_WAIT_SOF1;
+}
+
+int proto_parser_feed_byte(proto_parser_t *p, uint8_t byte, proto_frame_t *out_frame)
+{
+    if (p == NULL || out_frame == NULL) {
+        return PROTO_ERR_ARG;
+    }
+
+    switch (p->state) {
+    case PROTO_STATE_WAIT_SOF1:
+        if (byte == PROTO_SOF_0) {
+            p->buf[0] = byte;
+            p->pos = 1u;
+            p->state = PROTO_STATE_WAIT_SOF2;
+        } else {
+            p->stats.garbage_bytes++;
+        }
+        return 0;
+
+    case PROTO_STATE_WAIT_SOF2:
+        if (byte == PROTO_SOF_1) {
+            p->buf[1] = byte;
+            p->pos = 2u;
+            p->state = PROTO_STATE_READ_HEADER;
+        } else if (byte == PROTO_SOF_0) {
+            p->stats.garbage_bytes++;
+            p->buf[0] = byte;
+            p->pos = 1u;
+        } else {
+            p->stats.garbage_bytes += 2u;
+            p->pos = 0u;
+            p->state = PROTO_STATE_WAIT_SOF1;
+        }
+        return 0;
+
+    case PROTO_STATE_READ_HEADER:
+        p->buf[p->pos] = byte;
+        p->pos++;
+        if (p->pos == 7u) {
+            uint8_t ver = p->buf[2];
+            uint16_t len = (uint16_t)(((uint16_t)p->buf[5] << 8) | (uint16_t)p->buf[6]);
+
+            if (ver != PROTO_VERSION) {
+                p->stats.bad_ver_errors++;
+                p->pos = 0u;
+                p->state = PROTO_STATE_WAIT_SOF1;
+                return 0;
+            }
+            if (len > PROTO_MAX_PAYLOAD) {
+                p->stats.bad_len_errors++;
+                p->pos = 0u;
+                p->state = PROTO_STATE_WAIT_SOF1;
+                return 0;
+            }
+
+            p->payload_len = len;
+            if (len == 0u) {
+                p->state = PROTO_STATE_READ_CRC;
+            } else {
+                p->state = PROTO_STATE_READ_PAYLOAD;
+            }
+        }
+        return 0;
+
+    case PROTO_STATE_READ_PAYLOAD:
+        p->buf[p->pos] = byte;
+        p->pos++;
+        if (p->pos == (size_t)7u + p->payload_len) {
+            p->state = PROTO_STATE_READ_CRC;
+        }
+        return 0;
+
+    case PROTO_STATE_READ_CRC:
+        p->buf[p->pos] = byte;
+        p->pos++;
+        if (p->pos == (size_t)PROTO_OVERHEAD + p->payload_len) {
+            int ret = proto_decode_frame(p->buf, p->pos, out_frame);
+            p->pos = 0u;
+            p->state = PROTO_STATE_WAIT_SOF1;
+            if (ret == PROTO_OK) {
+                p->stats.valid_frames++;
+                return 1;
+            } else if (ret == PROTO_ERR_BAD_CRC) {
+                p->stats.crc_errors++;
+                return 0;
+            } else {
+                return 0;
+            }
+        }
+        return 0;
+
+    default:
+        p->pos = 0u;
+        p->state = PROTO_STATE_WAIT_SOF1;
+        return 0;
+    }
+}
