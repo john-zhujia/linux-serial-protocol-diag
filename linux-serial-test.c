@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <sys/file.h>
 #include <signal.h>
+#include "protocol.h"
 
 /*
  * glibc for MIPS has its own bits/termios.h which does not define
@@ -74,6 +75,7 @@ int _cl_rx_timeout_ms = 2000;
 int _cl_tx_timeout_ms = 2000;
 int _cl_error_on_timeout = 0;
 int _cl_no_icount = 0;
+int _cl_proto = 0;
 int _cl_flush_buffers = 0;
 
 // Module variables
@@ -87,6 +89,8 @@ size_t _write_size;
 long long int _write_count = 0;
 long long int _read_count = 0;
 long long int _error_count = 0;
+static proto_parser_t _proto_parser;
+static uint8_t _proto_tx_seq = 0;
 
 volatile sig_atomic_t sigint_received = 0;
 void sigint_handler(int s)
@@ -330,12 +334,16 @@ static void display_help(void)
 			"  -Z, --error-on-timeout   Treat timeouts as errors\n"
 			"  -n, --no-icount          Do not request driver for counts of input serial line interrupts (TIOCGICOUNT)\n"
 			"  -f, --flush-buffers      Flush RX and TX buffers before starting\n"
+			"      --proto              Enable custom binary frame protocol mode\n"
 			"\n"
 		);
 }
 
 static void process_options(int argc, char * argv[])
 {
+	enum {
+    OPT_PROTO = 1000
+};
 	for (;;) {
 		int option_index = 0;
 		static const char *short_options = "hb:p:d:D:TRsSy:z:cBertq::Qml:a:w:o:i:P:kKAI:O:W:Znf";
@@ -374,6 +382,7 @@ static void process_options(int argc, char * argv[])
 			{"error-on-timeout", no_argument, 0, 'Z'},
 			{"no-icount", no_argument, 0, 'n'},
 			{"flush-buffers", no_argument, 0, 'f'},
+			{"proto", no_argument, 0, OPT_PROTO},
 			{0,0,0,0},
 		};
 
@@ -518,6 +527,9 @@ static void process_options(int argc, char * argv[])
 		case 'f':
 			_cl_flush_buffers = 1;
 			break;
+		case OPT_PROTO:
+			_cl_proto = 1;
+			break;
 		}
 	}
 }
@@ -527,7 +539,15 @@ static void dump_serial_port_stats(void)
 	struct serial_icounter_struct icount = { 0 };
 
 	printf("%s: count for this session: rx=%lld, tx=%lld, rx err=%lld\n", _cl_port, _read_count, _write_count, _error_count);
-
+	if (_cl_proto) {
+		printf("%s: proto stats: valid=%llu, garbage=%llu, bad_ver=%llu, bad_len=%llu, crc_err=%llu\n",
+			   _cl_port,
+			   (unsigned long long)_proto_parser.stats.valid_frames,
+			   (unsigned long long)_proto_parser.stats.garbage_bytes,
+			   (unsigned long long)_proto_parser.stats.bad_ver_errors,
+			   (unsigned long long)_proto_parser.stats.bad_len_errors,
+			   (unsigned long long)_proto_parser.stats.crc_errors);
+	}
 	if (!_cl_no_icount) {
 		int ret = ioctl(_fd, TIOCGICOUNT, &icount);
 		if (ret < 0) {
@@ -547,9 +567,56 @@ static unsigned char next_count_value(unsigned char c)
 		c = 32;
 	return c;
 }
-
+static void process_proto_read(void)
+{ 
+	unsigned char rb[256];
+	ssize_t c = read(_fd, rb, sizeof(rb));
+	if (c < 0) {
+		if (errno != EAGAIN) {
+			printf("read failed - errno=%d (%s)\n", errno, strerror(errno));			
+		}
+		return;
+	}
+	if(c==0)
+	{
+		return;
+	}
+	if (c>0)  
+	{
+		_read_count += c;
+		if (_cl_rx_detailed||_cl_rx_dump) {
+			dump_data(rb, (int)c);
+		}
+		proto_frame_t frame;
+		for(int i=0;i<c;i++)
+		{
+			int ret = proto_parser_feed_byte(&_proto_parser, rb[i], &frame);
+			if (ret == 1) {
+				if (frame.type == PROTO_TYPE_TELEMETRY) {
+					power_telemetry_t t;
+					ret = proto_decode_telemetry(frame.payload, frame.len, &t);
+					if (ret == PROTO_OK) {
+						printf("[RX] seq=%u V=%u mV I=%u mA T=%.1f C (%u bytes) P=%.2f W\n",
+							frame.seq, t.voltage_mv, t.current_ma,
+							t.temp_deci_c / 10.0, frame.len,(double)t.voltage_mv * t.current_ma / 1000000.0);
+					} else {
+						fprintf(stderr, "Failed to decode telemetry: %d\n", ret);
+					}
+				} else {
+					fprintf(stderr, "Received unknown frame type: %u\n", frame.type);
+				}
+			} else if (ret < 0) {
+				fprintf(stderr, "Failed to parse byte: %d\n", ret);
+			}
+		}
+	}
+}
 static void process_read_data(void)
 {
+		if (_cl_proto) {
+		process_proto_read();
+		return;
+	}
 	unsigned char rb[1024];
 	int loopcounter = 0;
 	int actual_read_count = 0;
@@ -605,8 +672,59 @@ static void process_read_data(void)
 	}
 }
 
+static void process_proto_write(void)
+{
+	power_telemetry_t t;
+	t.voltage_mv=12000 + (_proto_tx_seq % 10) * 50;
+	t.current_ma=1500 + (_proto_tx_seq % 5) * 100;
+	t.temp_deci_c= 365 -(_proto_tx_seq % 6) * 100;
+	proto_frame_t frame;
+	frame.version = PROTO_VERSION;
+frame.type = PROTO_TYPE_TELEMETRY;
+frame.seq = _proto_tx_seq;
+	int ret = proto_encode_telemetry(&t, frame.payload, sizeof(frame.payload), &frame.len);
+	if (ret != PROTO_OK) {
+		fprintf(stderr, "Failed to encode telemetry: %d\n", ret);
+		return;		
+	}
+	uint8_t raw[PROTO_MAX_FRAME_LEN];
+	size_t raw_len = 0;
+	ret = proto_encode_frame(&frame, raw, sizeof(raw), &raw_len);
+	if (ret != PROTO_OK) {
+		fprintf(stderr, "Failed to encode frame: %d\n", ret);
+		return;	
+	}
+	ssize_t c = write(_fd, raw, raw_len);
+	if (c < 0) {
+		if (errno != EAGAIN) {
+			printf("write failed - errno=%d (%s)\n", errno, strerror(errno));
+		}
+		return;
+	}else
+	{
+		_write_count += c;
+		if((size_t)c != raw_len)
+		{
+			fprintf(stderr, "Warning: wrote %zd bytes, expected %zu\n", c, raw_len);
+			return;
+		}
+	}
+	printf("[TX] seq=%u V=%u mV I=%u mA T=%.1f C (%zu bytes)\n",
+       _proto_tx_seq, t.voltage_mv, t.current_ma,
+       t.temp_deci_c / 10.0, raw_len);
+	   if (_cl_tx_detailed) {
+    dump_data(raw, (int)raw_len);
+}	
+	_proto_tx_seq++;
+}
+
+
 static void process_write_data(void)
 {
+	if (_cl_proto) {
+    process_proto_write();
+    return;
+}
 	ssize_t count = 0;
 	size_t actual_write_size = 0;
 	int repeat = (_cl_tx_bytes == 0);
@@ -853,7 +971,9 @@ int main(int argc, char * argv[])
 	if (_cl_ascii_range) {
 		_read_count_value = _write_count_value = 32;
 	}
-
+	if (_cl_proto) {
+		proto_parser_init(&_proto_parser);
+	}
 	struct pollfd serial_poll;
 	serial_poll.fd = _fd;
 	if (!_cl_no_rx) {
