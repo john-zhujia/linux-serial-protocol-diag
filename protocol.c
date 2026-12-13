@@ -227,3 +227,17 @@ int proto_parser_feed_byte(proto_parser_t *p, uint8_t byte, proto_frame_t *out_f
         return 0;
     }
 }
+int proto_parser_finish(proto_parser_t *p)
+{
+    if (p == NULL) {
+        return PROTO_ERR_ARG;
+    }
+    if (p->state != PROTO_STATE_WAIT_SOF1) {
+        p->stats.truncated_frames++;
+        p->pos = 0u;
+        p->payload_len = 0u;
+        p->state = PROTO_STATE_WAIT_SOF1;
+        return 1;
+    }
+    return PROTO_OK;
+}

@@ -304,6 +304,55 @@ static int test_max_payload_and_null_guards(void)
     return 0;
 }
 
+static int test_truncated_frame_finish(void)
+{
+    uint8_t raw[PROTO_MAX_FRAME_LEN];
+    size_t raw_len = 0u;
+    EXPECT_EQ(build_telemetry_frame(30u, 12000u, 1500u, 365, raw, sizeof(raw), &raw_len),
+              0, "build frame for truncation test");
+    EXPECT_EQ(raw_len, 15u, "truncation test frame len");
+
+    EXPECT_EQ(proto_parser_finish(NULL), PROTO_ERR_ARG, "finish null guard");
+
+    proto_parser_t p;
+    proto_frame_t out[2];
+    size_t count = 0u;
+    proto_parser_init(&p);
+
+    /* 1. 正常完整帧结束后调用 finish：不应误报截断 */
+    EXPECT_EQ(feed_in_chunks(&p, raw, raw_len, 4u, out, 2u, &count),
+              0, "feed full frame before finish");
+    EXPECT_EQ(count, 1u, "full frame decoded");
+    EXPECT_EQ(proto_parser_finish(&p), 0, "finish on idle returns 0");
+    EXPECT_EQ(p.stats.valid_frames, 1u, "valid_frames == 1");
+    EXPECT_EQ(p.stats.truncated_frames, 0u, "no false truncation on complete frame");
+
+    /* 2. 喂入半截帧（15B 中的前 9B）：未调 finish 前不应误报 */
+    EXPECT_EQ(feed_in_chunks(&p, raw, 9u, 3u, out, 2u, &count),
+              0, "feed partial frame");
+    EXPECT_EQ(count, 0u, "partial frame not decoded");
+    EXPECT_EQ(p.stats.truncated_frames, 0u, "partial read alone must not report truncated");
+
+    /* 3. 会话结束调用 finish：应检出 1 次截断并复位 */
+    EXPECT_EQ(proto_parser_finish(&p), 1, "finish detects truncated frame");
+    EXPECT_EQ(p.stats.truncated_frames, 1u, "truncated_frames == 1");
+    EXPECT_EQ(p.state, PROTO_STATE_WAIT_SOF1, "state reset to WAIT_SOF1");
+    EXPECT_EQ(p.pos, 0u, "pos reset to 0");
+
+    /* 4. 重复调用 finish：不重复计数 */
+    EXPECT_EQ(proto_parser_finish(&p), 0, "second finish returns 0");
+    EXPECT_EQ(p.stats.truncated_frames, 1u, "truncated_frames stays 1");
+
+    /* 5. 复位后再来一帧好帧：应能正常解析 */
+    EXPECT_EQ(feed_in_chunks(&p, raw, raw_len, 5u, out, 2u, &count),
+              0, "feed good frame after truncation reset");
+    EXPECT_EQ(count, 1u, "recovered frame count");
+    EXPECT_EQ(out[0].seq, 30u, "recovered frame seq");
+    EXPECT_EQ(p.stats.valid_frames, 2u, "valid_frames == 2");
+    EXPECT_EQ(p.stats.truncated_frames, 1u, "truncated_frames still 1");
+    return 0;
+}
+
 int main(void)
 {
     if (test_fragmentation_consistency() != 0) return 1;
@@ -313,7 +362,8 @@ int main(void)
     if (test_bad_len_recovery() != 0) return 1;
     if (test_bad_crc_recovery() != 0) return 1;
     if (test_max_payload_and_null_guards() != 0) return 1;
+    if (test_truncated_frame_finish() != 0) return 1;
 
-    printf("ALL parser tests PASSED! (7/7 suites)\n");
+    printf("ALL parser tests PASSED! (8/8 suites)\n");
     return 0;
 }

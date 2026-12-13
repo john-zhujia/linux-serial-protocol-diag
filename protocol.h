@@ -72,6 +72,7 @@ typedef struct {
     uint64_t bad_ver_errors;    /* 版本号不对的坏帧数 */
     uint64_t bad_len_errors;    /* 长度超限 (>256) 的坏帧数 */
     uint64_t crc_errors;        /* CRC16 校验失败的坏帧数 */
+    uint64_t truncated_frames;  /* 流/会话结束时停留在半截状态的残缺帧数 */
 } proto_parser_stats_t;
 
 typedef struct {
@@ -87,4 +88,5 @@ void proto_parser_init(proto_parser_t *p);
 
 /* 逐字节喂入解析器：解出 1 个完整合法帧返回 1，未完成/坏帧返回 0，空指针返回 PROTO_ERR_ARG */
 int proto_parser_feed_byte(proto_parser_t *p, uint8_t byte, proto_frame_t *out_frame);
+int proto_parser_finish(proto_parser_t *p);
 #endif /* PROTOCOL_H */

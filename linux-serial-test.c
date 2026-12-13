@@ -540,13 +540,14 @@ static void dump_serial_port_stats(void)
 
 	printf("%s: count for this session: rx=%lld, tx=%lld, rx err=%lld\n", _cl_port, _read_count, _write_count, _error_count);
 	if (_cl_proto) {
-		printf("%s: proto stats: valid=%llu, garbage=%llu, bad_ver=%llu, bad_len=%llu, crc_err=%llu\n",
+		printf("%s: proto stats: valid=%llu, garbage=%llu, bad_ver=%llu, bad_len=%llu, crc_err=%llu, truncated=%llu\n",
 			   _cl_port,
 			   (unsigned long long)_proto_parser.stats.valid_frames,
 			   (unsigned long long)_proto_parser.stats.garbage_bytes,
 			   (unsigned long long)_proto_parser.stats.bad_ver_errors,
 			   (unsigned long long)_proto_parser.stats.bad_len_errors,
-			   (unsigned long long)_proto_parser.stats.crc_errors);
+			   (unsigned long long)_proto_parser.stats.crc_errors
+			   ,(unsigned long long)_proto_parser.stats.truncated_frames);
 	}
 	if (!_cl_no_icount) {
 		int ret = ioctl(_fd, TIOCGICOUNT, &icount);
@@ -602,6 +603,10 @@ static void process_proto_read(void)
 					} else {
 						fprintf(stderr, "Failed to decode telemetry: %d\n", ret);
 					}
+				} else if (frame.type == PROTO_TYPE_QUERY) {
+					printf("[RX] seq=%u QUERY (%u bytes)\n", frame.seq, frame.len);
+				} else if (frame.type == PROTO_TYPE_RESPONSE) {
+					printf("[RX] seq=%u RESPONSE (%u bytes)\n", frame.seq, frame.len);
 				} else {
 					fprintf(stderr, "Received unknown frame type: %u\n", frame.type);
 				}
@@ -1129,6 +1134,9 @@ int main(int argc, char * argv[])
 
 	printf("Terminating ...\n");
 	tcdrain(_fd);
+	if (_cl_proto) {
+		proto_parser_finish(&_proto_parser);
+	}
 	dump_serial_port_stats();
 	set_modem_lines(_fd, 0, TIOCM_LOOP); //seems not to be relevant for RTS reset
 
