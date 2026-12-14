@@ -1,9 +1,9 @@
 # 项目一首版回归验证记录（v1.0 / D8–D11）
 
-- **验证日期**：2026-12-13
+- **验证日期**：2026-12-13（2026-12-14 补充真实串口硬件回环实测）
 - **所属分支**：`feat/protocol-diag`
 - **上游基线**：`cbrake/linux-serial-test` commit `6a28493`（MIT 许可证）
-- **验证边界声明**：本文档所有测试均在 **离线单元测试（ASan）** 与 **Linux 伪终端（`socat` PTY）** 上完成，用于验证协议编解码、状态机解析与故障恢复逻辑的可复现性；**不等同于真实 UART 波特率误差或电气噪声测试**（USB 转 TTL 硬件回环与 STM32 联调将分开单独记录）。
+- **验证边界声明**：本文档严格区分三类证据——**① 离线单元测试（ASan）**、**② Linux 伪终端（`socat` PTY）故障注入回归**、**③ 真实物理串口硬件回环（USB 转 TTL `/dev/ttyACM0`，115200 波特率）**。PTY 模拟不替代真实串口，硬件回环仅验证单板自发自收与物理层分片，双机联调留待 D16 STM32F103C8T6 实测。
 
 ---
 
@@ -91,7 +91,30 @@ socat -d -d pty,raw,echo=0 pty,raw,echo=0
 
 ---
 
-## 6. 尚未覆盖项（留待后续阶段）
+## 6. 真实物理串口硬件回环实测（USB 转 TTL `/dev/ttyACM0`，与 PTY 独立记录）
 
-- **真实串口硬件回环（选做）**：USB 转 TTL 模块短接 `TXD ↔ RXD` 在 `/dev/ttyUSB0` 上实测（设备取回后补测并单独记录）。
+- **硬件与驱动**：USB 转 TTL 模块（`lsusb`: `ID 0843:5740 FIREPHX USB SER`），Ubuntu 内核自带 `cdc_acm` 驱动自动识别为 `/dev/ttyACM0`（权限 `crw-rw---- root:dialout`，通过 `sudo usermod -aG dialout $USER` 授权，未使用 `chmod 777`）。
+- **物理接线**：单根杜邦线短接模块 `TXD ↔ RXD`（`5V / 3V3 / GND` 悬空，未接 STM32）。
+- **执行命令**（目录：`linux-serial-test/`）：
+  ```bash
+  ./build/linux-serial-test -p /dev/ttyACM0 -b 115200 -m -n -f -T -D raw --proto -a 500 -o 3 -i 5
+  ```
+- **实测输出摘要**：
+  - 连续发送并回环接收 `seq=0..3` 共 **4 帧 / 60 字节**：
+    - `seq=0`：`V=12000 mV, I=1500 mA, T=36.5 C, P=18.00 W`
+    - `seq=1`：`V=12050 mV, I=1600 mA, T=26.5 C, P=19.28 W`
+    - `seq=2`：`V=12100 mV, I=1700 mA, T=16.5 C, P=20.57 W`
+    - `seq=3`：`V=12150 mV, I=1800 mA, T=6.5 C, P=21.87 W`
+  - 最终统计：
+    ```text
+    /dev/ttyACM0: count for this session: rx=60, tx=60, rx err=0
+    /dev/ttyACM0: proto stats: valid=4, garbage=0, bad_ver=0, bad_len=0, crc_err=0, truncated=0
+    [EXIT CODE] 0
+    ```
+- **关键真实硬件现象**：在 `115200` 波特率下每字节物理传输约 87 μs，单次 `write()` 发出的 15 字节在接收端自然被拆成了 **15 次单字节 `read()`**（总计 60 次 1 字节读取）；增量状态机跨全部 60 次分片读取零误报拼齐 4 帧，直观印证了字节流分片解析与“单次 `read()` 未满不判截断”设计的必要性。
+
+---
+
+## 7. 尚未覆盖项（留待后续阶段）
+
 - **通信可靠性与诊断进阶（D12–D16）**：非阻塞短写缓存续发、`CLOCK_MONOTONIC` 请求超时与迟到/重复应答识别、分类诊断报告、自动回归脚本与 STM32F103C8T6 最小串口联调。
