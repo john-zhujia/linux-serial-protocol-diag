@@ -6,6 +6,7 @@ add_executable(linux-serial-test
     linux-serial-test.c
     crc16.c
     protocol.c
+    proto_io.c
 )
 target_link_libraries(linux-serial-test rt)
 install(TARGETS linux-serial-test DESTINATION bin)

@@ -19,6 +19,7 @@
 #include <sys/file.h>
 #include <signal.h>
 #include "protocol.h"
+#include "proto_io.h"
 
 /*
  * glibc for MIPS has its own bits/termios.h which does not define
@@ -89,9 +90,12 @@ size_t _write_size;
 long long int _write_count = 0;
 long long int _read_count = 0;
 long long int _error_count = 0;
+static proto_tx_buf_t _proto_tx;
+static power_telemetry_t _proto_tx_cur_tel;
 static proto_parser_t _proto_parser;
+static size_t _proto_tx_cur_len = 0;
 static uint8_t _proto_tx_seq = 0;
-
+static uint64_t _proto_rx_eagain = 0, _proto_rx_eintr = 0, _proto_poll_eintr = 0;
 volatile sig_atomic_t sigint_received = 0;
 void sigint_handler(int s)
 {
@@ -548,6 +552,16 @@ static void dump_serial_port_stats(void)
 			   (unsigned long long)_proto_parser.stats.bad_len_errors,
 			   (unsigned long long)_proto_parser.stats.crc_errors
 			   ,(unsigned long long)_proto_parser.stats.truncated_frames);
+		printf("%s: proto io: tx_frames=%llu, short_writes=%llu, tx_eagain=%llu, tx_eintr=%llu, tx_err=%llu, rx_eagain=%llu, rx_eintr=%llu, poll_eintr=%llu\n",
+			   _cl_port,
+			   (unsigned long long)_proto_tx.stats.frames_sent,
+			   (unsigned long long)_proto_tx.stats.short_writes,
+			   (unsigned long long)_proto_tx.stats.tx_eagain,
+			   (unsigned long long)_proto_tx.stats.tx_eintr,
+			   (unsigned long long)_proto_tx.stats.tx_errors,
+			   (unsigned long long)_proto_rx_eagain,
+			   (unsigned long long)_proto_rx_eintr,
+			   (unsigned long long)_proto_poll_eintr);
 	}
 	if (!_cl_no_icount) {
 		int ret = ioctl(_fd, TIOCGICOUNT, &icount);
@@ -569,11 +583,19 @@ static unsigned char next_count_value(unsigned char c)
 	return c;
 }
 static void process_proto_read(void)
-{ 
+{ ssize_t c;
 	unsigned char rb[256];
-	ssize_t c = read(_fd, rb, sizeof(rb));
+	do{
+		 c= read(_fd, rb, sizeof(rb));
+		if(c < 0 && errno == EINTR) _proto_rx_eintr++;
+
+	}while (c < 0 && errno == EINTR && !sigint_received);
+	
 	if (c < 0) {
-		if (errno != EAGAIN) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			_proto_rx_eagain++;
+		}
+		else if (errno != EINTR){
 			printf("read failed - errno=%d (%s)\n", errno, strerror(errno));			
 		}
 		return;
@@ -677,8 +699,9 @@ static void process_read_data(void)
 	}
 }
 
-static void process_proto_write(void)
+static int process_proto_write(void)
 {
+	if (!proto_tx_has_pending(&_proto_tx)) {
 	power_telemetry_t t;
 	t.voltage_mv=12000 + (_proto_tx_seq % 10) * 50;
 	t.current_ma=1500 + (_proto_tx_seq % 5) * 100;
@@ -690,39 +713,53 @@ frame.seq = _proto_tx_seq;
 	int ret = proto_encode_telemetry(&t, frame.payload, sizeof(frame.payload), &frame.len);
 	if (ret != PROTO_OK) {
 		fprintf(stderr, "Failed to encode telemetry: %d\n", ret);
-		return;		
+		return PROTO_TX_ERR;		
 	}
+
 	uint8_t raw[PROTO_MAX_FRAME_LEN];
 	size_t raw_len = 0;
 	ret = proto_encode_frame(&frame, raw, sizeof(raw), &raw_len);
 	if (ret != PROTO_OK) {
 		fprintf(stderr, "Failed to encode frame: %d\n", ret);
-		return;	
+		return PROTO_TX_ERR;	
 	}
-	ssize_t c = write(_fd, raw, raw_len);
-	if (c < 0) {
-		if (errno != EAGAIN) {
-			printf("write failed - errno=%d (%s)\n", errno, strerror(errno));
+	
+		if (proto_tx_load(&_proto_tx, raw, raw_len) != 0) {
+			fprintf(stderr, "Failed to load tx buffer\n");
+			return PROTO_TX_ERR;
 		}
-		return;
-	}else
+		_proto_tx_cur_tel = t;
+		_proto_tx_cur_len = raw_len;
+	}  /* ← 原本第 710 行的 } 挪到这里才闭合 */
+	
+	size_t written_now = 0;
+	int st = proto_tx_flush(&_proto_tx, _fd, NULL, &written_now);
+	_write_count += (long long)written_now;
+	if(st==PROTO_TX_COMPLETE)
 	{
-		_write_count += c;
-		if((size_t)c != raw_len)
-		{
-			fprintf(stderr, "Warning: wrote %zd bytes, expected %zu\n", c, raw_len);
-			return;
-		}
-	}
 	printf("[TX] seq=%u V=%u mV I=%u mA T=%.1f C (%zu bytes)\n",
-       _proto_tx_seq, t.voltage_mv, t.current_ma,
-       t.temp_deci_c / 10.0, raw_len);
+       _proto_tx_seq, _proto_tx_cur_tel.voltage_mv, _proto_tx_cur_tel.current_ma,
+       _proto_tx_cur_tel.temp_deci_c / 10.0, _proto_tx_cur_len);
 	   if (_cl_tx_detailed) {
-    dump_data(raw, (int)raw_len);
+    dump_data(_proto_tx.buf, (int)_proto_tx_cur_len);
 }	
 	_proto_tx_seq++;
+	return PROTO_TX_COMPLETE;
 }
 
+
+else if(st==PROTO_TX_ERR)
+{
+	printf("write failed - errno=%d (%s)\n", errno, strerror(errno));
+	return PROTO_TX_ERR;
+}
+else if(st==PROTO_TX_PENDING)
+{
+	/* Handle pending state if needed */
+	return PROTO_TX_PENDING;
+}
+return st;
+}
 
 static void process_write_data(void)
 {
@@ -977,9 +1014,10 @@ int main(int argc, char * argv[])
 		_read_count_value = _write_count_value = 32;
 	}
 	if (_cl_proto) {
+		proto_tx_init(&_proto_tx);
 		proto_parser_init(&_proto_parser);
 	}
-	struct pollfd serial_poll;
+	struct pollfd serial_poll={0};
 	serial_poll.fd = _fd;
 	if (!_cl_no_rx) {
 		serial_poll.events |= POLLIN;
@@ -1014,7 +1052,38 @@ int main(int argc, char * argv[])
 
 	while (!(_cl_no_rx && _cl_no_tx) && !sigint_received ) {
 		struct timespec current;
-		int retval = poll(&serial_poll, 1, 1000);
+		int poll_timeout_ms = 1000;
+		if (_cl_proto)
+		{
+			struct timespec now;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			if (_cl_no_tx || _cl_tx_wait) {
+    serial_poll.events &= ~POLLOUT;
+}
+else if(proto_tx_has_pending(&_proto_tx))
+{
+	serial_poll.events |= POLLOUT;
+}
+
+else if (_cl_tx_delay) {
+	int ms_since_last_write = diff_ms(&now, &last_write);
+	if (ms_since_last_write >=_cl_tx_delay) {
+		serial_poll.events |= POLLOUT;
+	}
+	else{
+		serial_poll.events &= ~POLLOUT;
+		int remain = _cl_tx_delay - ms_since_last_write;
+		if (remain < poll_timeout_ms) {
+			poll_timeout_ms = remain;
+}
+	}
+}
+
+else {
+    serial_poll.events |= POLLOUT;
+}
+		}
+		int retval = poll(&serial_poll, 1, poll_timeout_ms);
 
 		clock_gettime(CLOCK_MONOTONIC, &current);
 
@@ -1033,7 +1102,17 @@ int main(int argc, char * argv[])
 		}
 
 		if (retval == -1) {
+			if (errno == EINTR) {
+				if (_cl_proto) {
+					_proto_poll_eintr++;
+				}
+				if (sigint_received) {
+					break;
+				}
+				continue;
+			}
 			perror("poll()");
+			break;
 		} else if (retval) {
 			if (serial_poll.revents & POLLIN) {
 				if (_cl_rx_delay) {
@@ -1049,17 +1128,37 @@ int main(int argc, char * argv[])
 				}
 			}
 
+			if (_cl_proto && (serial_poll.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+				fprintf(stderr, "%s: poll error/hangup (revents=0x%x), exiting.\n",
+					_cl_port, (unsigned int)serial_poll.revents);
+				break;
+			}
+
 			if (serial_poll.revents & POLLOUT) {
-				if (_cl_tx_delay) {
-					// only write if it has been tx-delay ms
-					// since the last write
-					if (diff_ms(&current, &last_write) > _cl_tx_delay) {
+				if (_cl_proto) {
+					int can_write = proto_tx_has_pending(&_proto_tx) ||
+						(_cl_tx_delay <= 0) ||
+						(diff_ms(&current, &last_write) >= _cl_tx_delay);
+					if (can_write) {
+						int st = process_proto_write();
+						if (st == PROTO_TX_COMPLETE) {
+							last_write = current;
+						} else if (st == PROTO_TX_ERR) {
+							break;
+						}
+					}
+				} else {
+					if (_cl_tx_delay) {
+						// only write if it has been tx-delay ms
+						// since the last write
+						if (diff_ms(&current, &last_write) > _cl_tx_delay) {
+							process_write_data();
+							last_write = current;
+						}
+					} else {
 						process_write_data();
 						last_write = current;
 					}
-				} else {
-					process_write_data();
-					last_write = current;
 				}
 			}
 		}
