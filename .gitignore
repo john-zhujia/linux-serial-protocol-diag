@@ -4,4 +4,8 @@ Makefile
 cmake_install.cmake
 linux-serial-test
 build
+build-asan
+__pycache__/
+*.pyc
+
 

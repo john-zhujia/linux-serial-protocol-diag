@@ -18,8 +18,12 @@
 #include <errno.h>
 #include <sys/file.h>
 #include <signal.h>
+#include <inttypes.h>
+#include <limits.h>
 #include "protocol.h"
 #include "proto_io.h"
+#include "proto_txn.h"
+#include "proto_diag.h"
 
 /*
  * glibc for MIPS has its own bits/termios.h which does not define
@@ -77,6 +81,13 @@ int _cl_tx_timeout_ms = 2000;
 int _cl_error_on_timeout = 0;
 int _cl_no_icount = 0;
 int _cl_proto = 0;
+int _cl_proto_req = 0;
+int _cl_rsp_timeout_ms = 500;
+int _cl_req_count = 0;
+int _cl_replay_chunk = 64;
+char *_cl_report_path = NULL;
+char *_cl_save_raw_path = NULL;
+char *_cl_replay_path = NULL;
 int _cl_flush_buffers = 0;
 
 // Module variables
@@ -93,28 +104,43 @@ long long int _error_count = 0;
 static proto_tx_buf_t _proto_tx;
 static power_telemetry_t _proto_tx_cur_tel;
 static proto_parser_t _proto_parser;
+static proto_txn_t _proto_txn;
 static size_t _proto_tx_cur_len = 0;
 static uint8_t _proto_tx_seq = 0;
 static uint64_t _proto_rx_eagain = 0, _proto_rx_eintr = 0, _proto_poll_eintr = 0;
+static uint64_t _proto_telemetry_frames = 0;
+static uint64_t _proto_query_frames = 0;
+static uint64_t _proto_response_frames = 0;
+static uint64_t _proto_unknown_type_frames = 0;
+static uint64_t _proto_telemetry_decode_err = 0;
+static int64_t _proto_last_tx_done_ms = 0;
+static FILE *_save_raw_fp = NULL;
 volatile sig_atomic_t sigint_received = 0;
 void sigint_handler(int s)
 {
+	(void)s;
 	sigint_received += 1;
 
 	//if it hangs in the loop or afterwards, this one gives the opportunity to stop right away
 	if (sigint_received > 3) {
-		exit(-1);
+		_exit(130);
 	}
 }
 
 static void exit_handler(void)
 {
 	printf("Exit handler: Cleaning up ...\n");
-	tcflush(_fd, TCIOFLUSH);
+
+	if (_save_raw_fp != NULL) {
+		fclose(_save_raw_fp);
+		_save_raw_fp = NULL;
+	}
 
 	if (_fd >= 0) {
+		tcflush(_fd, TCIOFLUSH);
 		flock(_fd, LOCK_UN);
 		close(_fd);
+		_fd = -1;
 	}
 
 	if (_cl_port) {
@@ -125,6 +151,21 @@ static void exit_handler(void)
 	if (_write_data) {
 		free(_write_data);
 		_write_data = NULL;
+	}
+
+	if (_cl_report_path) {
+		free(_cl_report_path);
+		_cl_report_path = NULL;
+	}
+
+	if (_cl_save_raw_path) {
+		free(_cl_save_raw_path);
+		_cl_save_raw_path = NULL;
+	}
+
+	if (_cl_replay_path) {
+		free(_cl_replay_path);
+		_cl_replay_path = NULL;
 	}
 }
 
@@ -339,15 +380,46 @@ static void display_help(void)
 			"  -n, --no-icount          Do not request driver for counts of input serial line interrupts (TIOCGICOUNT)\n"
 			"  -f, --flush-buffers      Flush RX and TX buffers before starting\n"
 			"      --proto              Enable custom binary frame protocol mode\n"
+			"      --proto-req          Enable single-in-flight QUERY/RESPONSE transaction mode (implies --proto)\n"
+			"      --rsp-timeout <ms>   Response timeout in ms for --proto-req (default 500)\n"
+			"      --req-count <n>      Stop after N requests complete/timeout in --proto-req (0 = unlimited)\n"
+			"      --report <path>      Write structured JSON diagnostic report to file\n"
+			"      --save-raw <path>    Save raw received serial/PTY bytes to file for later replay\n"
+			"      --replay <path>      Offline deterministic replay of a binary capture/fixture file\n"
+			"      --replay-chunk <n>   Chunk size in bytes for --replay (default 64)\n"
 			"\n"
 		);
+}
+
+static int parse_int_option(const char *name, const char *arg, int min_val)
+{
+	if (arg == NULL || arg[0] == '\0') {
+		fprintf(stderr, "ERROR: %s requires an integer value\n", name);
+		exit(EXIT_FAILURE);
+	}
+	char *endptr = NULL;
+	errno = 0;
+	long val = strtol(arg, &endptr, 10);
+	if (errno != 0 || endptr == arg || *endptr != '\0' || val < min_val || val > INT32_MAX) {
+		fprintf(stderr, "ERROR: invalid value '%s' for %s (expected integer >= %d)\n",
+				arg, name, min_val);
+		exit(EXIT_FAILURE);
+	}
+	return (int)val;
 }
 
 static void process_options(int argc, char * argv[])
 {
 	enum {
-    OPT_PROTO = 1000
-};
+		OPT_PROTO = 1000,
+		OPT_PROTO_REQ,
+		OPT_RSP_TIMEOUT,
+		OPT_REQ_COUNT,
+		OPT_REPORT,
+		OPT_SAVE_RAW,
+		OPT_REPLAY,
+		OPT_REPLAY_CHUNK
+	};
 	for (;;) {
 		int option_index = 0;
 		static const char *short_options = "hb:p:d:D:TRsSy:z:cBertq::Qml:a:w:o:i:P:kKAI:O:W:Znf";
@@ -387,6 +459,13 @@ static void process_options(int argc, char * argv[])
 			{"no-icount", no_argument, 0, 'n'},
 			{"flush-buffers", no_argument, 0, 'f'},
 			{"proto", no_argument, 0, OPT_PROTO},
+			{"proto-req", no_argument, 0, OPT_PROTO_REQ},
+			{"rsp-timeout", required_argument, 0, OPT_RSP_TIMEOUT},
+			{"req-count", required_argument, 0, OPT_REQ_COUNT},
+			{"report", required_argument, 0, OPT_REPORT},
+			{"save-raw", required_argument, 0, OPT_SAVE_RAW},
+			{"replay", required_argument, 0, OPT_REPLAY},
+			{"replay-chunk", required_argument, 0, OPT_REPLAY_CHUNK},
 			{0,0,0,0},
 		};
 
@@ -534,7 +613,86 @@ static void process_options(int argc, char * argv[])
 		case OPT_PROTO:
 			_cl_proto = 1;
 			break;
+		case OPT_PROTO_REQ:
+			_cl_proto = 1;
+			_cl_proto_req = 1;
+			break;
+		case OPT_RSP_TIMEOUT:
+			_cl_rsp_timeout_ms = parse_int_option("--rsp-timeout", optarg, 1);
+			break;
+		case OPT_REQ_COUNT:
+			_cl_req_count = parse_int_option("--req-count", optarg, 0);
+			break;
+		case OPT_REPORT:
+			free(_cl_report_path);
+			_cl_report_path = strdup(optarg);
+			break;
+		case OPT_SAVE_RAW:
+			free(_cl_save_raw_path);
+			_cl_save_raw_path = strdup(optarg);
+			break;
+		case OPT_REPLAY:
+			free(_cl_replay_path);
+			_cl_replay_path = strdup(optarg);
+			_cl_proto = 1;
+			break;
+		case OPT_REPLAY_CHUNK:
+			_cl_replay_chunk = parse_int_option("--replay-chunk", optarg, 1);
+			break;
 		}
+	}
+}
+
+static int64_t timespec_to_ms(const struct timespec *ts)
+{
+	return (int64_t)ts->tv_sec * 1000 + ts->tv_nsec / 1000000;
+}
+
+static int64_t monotonic_now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return timespec_to_ms(&ts);
+}
+
+static void clamp_poll_timeout(int *poll_timeout_ms, int64_t remain_ms)
+{
+	if (remain_ms < 0) {
+		remain_ms = 0;
+	}
+	if (remain_ms < (int64_t)(*poll_timeout_ms)) {
+		*poll_timeout_ms = (int)remain_ms;
+	}
+}
+
+static void populate_proto_diag_report(proto_diag_report_t *report,
+									   const char *exit_reason,
+									   int64_t duration_ms)
+{
+	memset(report, 0, sizeof(*report));
+	report->mode = _cl_proto_req ? "request_response" : "telemetry";
+	report->source = _cl_port;
+	report->exit_reason = exit_reason;
+	report->duration_ms = (duration_ms >= 0) ? duration_ms : 0;
+	report->rsp_timeout_ms = _cl_proto_req ? _cl_rsp_timeout_ms : 0;
+	report->rx_bytes = (_read_count > 0) ? (uint64_t)_read_count : 0u;
+	report->tx_bytes = (_write_count > 0) ? (uint64_t)_write_count : 0u;
+	report->rx_eagain = _proto_rx_eagain;
+	report->rx_eintr = _proto_rx_eintr;
+	report->poll_eintr = _proto_poll_eintr;
+	report->telemetry_frames = _proto_telemetry_frames;
+	report->query_frames = _proto_query_frames;
+	report->response_frames = _proto_response_frames;
+	report->unknown_type_frames = _proto_unknown_type_frames;
+	report->telemetry_decode_errors = _proto_telemetry_decode_err;
+	report->txn_enabled = _cl_proto_req ? 1 : 0;
+	report->parser = _proto_parser.stats;
+	report->tx = _proto_tx.stats;
+	if (_cl_proto_req) {
+		report->txn = _proto_txn.stats;
+	} else {
+		report->txn.last_rtt_ms = -1;
+		report->txn.max_rtt_ms = -1;
 	}
 }
 
@@ -562,6 +720,18 @@ static void dump_serial_port_stats(void)
 			   (unsigned long long)_proto_rx_eagain,
 			   (unsigned long long)_proto_rx_eintr,
 			   (unsigned long long)_proto_poll_eintr);
+		if (_cl_proto_req) {
+			printf("%s: proto txn: req_sent=%llu, matched=%llu, timeouts=%llu, late=%llu, dup=%llu, unexpected=%llu, last_rtt_ms=%" PRId64 ", max_rtt_ms=%" PRId64 "\n",
+				   _cl_port,
+				   (unsigned long long)_proto_txn.stats.requests_sent,
+				   (unsigned long long)_proto_txn.stats.responses_matched,
+				   (unsigned long long)_proto_txn.stats.timeouts,
+				   (unsigned long long)_proto_txn.stats.late_responses,
+				   (unsigned long long)_proto_txn.stats.duplicate_responses,
+				   (unsigned long long)_proto_txn.stats.unexpected_responses,
+				   _proto_txn.stats.last_rtt_ms,
+				   _proto_txn.stats.max_rtt_ms);
+		}
 	}
 	if (!_cl_no_icount) {
 		int ret = ioctl(_fd, TIOCGICOUNT, &icount);
@@ -582,66 +752,112 @@ static unsigned char next_count_value(unsigned char c)
 		c = 32;
 	return c;
 }
-static void process_proto_read(void)
-{ ssize_t c;
-	unsigned char rb[256];
-	do{
-		 c= read(_fd, rb, sizeof(rb));
-		if(c < 0 && errno == EINTR) _proto_rx_eintr++;
+static void process_proto_read(int64_t now_ms, int expect_hangup)
+{
+	unsigned char rb[1024];
 
-	}while (c < 0 && errno == EINTR && !sigint_received);
-	
-	if (c < 0) {
-		if (errno == EAGAIN || errno == EWOULDBLOCK) {
-			_proto_rx_eagain++;
+	while (!sigint_received) {
+		ssize_t c;
+		do {
+			c = read(_fd, rb, sizeof(rb));
+			if (c < 0 && errno == EINTR) {
+				_proto_rx_eintr++;
+			}
+		} while (c < 0 && errno == EINTR && !sigint_received);
+
+		if (c < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				_proto_rx_eagain++;
+			} else if (errno == EIO && expect_hangup) {
+				/* Linux PTY returns EIO on read() once the remote peer hangs up */
+			} else if (errno != EINTR) {
+				printf("read failed - errno=%d (%s)\n", errno, strerror(errno));
+			}
+			return;
 		}
-		else if (errno != EINTR){
-			printf("read failed - errno=%d (%s)\n", errno, strerror(errno));			
+		if (c == 0) {
+			return;
 		}
-		return;
-	}
-	if(c==0)
-	{
-		return;
-	}
-	if (c>0)  
-	{
+
 		_read_count += c;
-		if (_cl_rx_detailed||_cl_rx_dump) {
+		if (_save_raw_fp != NULL) {
+			if (fwrite(rb, 1u, (size_t)c, _save_raw_fp) != (size_t)c) {
+				fprintf(stderr, "ERROR: failed writing raw capture file: %s\n", strerror(errno));
+			}
+		}
+		if (_cl_rx_detailed || _cl_rx_dump) {
 			dump_data(rb, (int)c);
 		}
+
 		proto_frame_t frame;
-		for(int i=0;i<c;i++)
-		{
+		for (ssize_t i = 0; i < c; i++) {
 			int ret = proto_parser_feed_byte(&_proto_parser, rb[i], &frame);
 			if (ret == 1) {
 				if (frame.type == PROTO_TYPE_TELEMETRY) {
+					_proto_telemetry_frames++;
 					power_telemetry_t t;
 					ret = proto_decode_telemetry(frame.payload, frame.len, &t);
 					if (ret == PROTO_OK) {
 						printf("[RX] seq=%u V=%u mV I=%u mA T=%.1f C (%u bytes) P=%.2f W\n",
-							frame.seq, t.voltage_mv, t.current_ma,
-							t.temp_deci_c / 10.0, frame.len,(double)t.voltage_mv * t.current_ma / 1000000.0);
+							   frame.seq, t.voltage_mv, t.current_ma,
+							   t.temp_deci_c / 10.0, frame.len,
+							   (double)t.voltage_mv * t.current_ma / 1000000.0);
 					} else {
+						_proto_telemetry_decode_err++;
 						fprintf(stderr, "Failed to decode telemetry: %d\n", ret);
 					}
 				} else if (frame.type == PROTO_TYPE_QUERY) {
+					_proto_query_frames++;
 					printf("[RX] seq=%u QUERY (%u bytes)\n", frame.seq, frame.len);
 				} else if (frame.type == PROTO_TYPE_RESPONSE) {
-					printf("[RX] seq=%u RESPONSE (%u bytes)\n", frame.seq, frame.len);
+					_proto_response_frames++;
+					if (_cl_proto_req) {
+						int64_t rtt_ms = -1;
+						int res = proto_txn_on_response(&_proto_txn, frame.seq, now_ms, &rtt_ms);
+						if (res == PROTO_RSP_MATCHED) {
+							_proto_last_tx_done_ms = now_ms;
+							power_telemetry_t t;
+							if (frame.len == 6u &&
+								proto_decode_telemetry(frame.payload, frame.len, &t) == PROTO_OK) {
+								printf("[RX][MATCHED] seq=%u rtt=%" PRId64 " ms V=%u mV I=%u mA T=%.1f C (%u bytes)\n",
+									   frame.seq, rtt_ms, t.voltage_mv, t.current_ma,
+									   t.temp_deci_c / 10.0, frame.len);
+							} else {
+								printf("[RX][MATCHED] seq=%u rtt=%" PRId64 " ms (%u bytes)\n",
+									   frame.seq, rtt_ms, frame.len);
+							}
+						} else if (res == PROTO_RSP_LATE) {
+							printf("[RX][LATE] seq=%u (%u bytes, ignored)\n", frame.seq, frame.len);
+						} else if (res == PROTO_RSP_DUPLICATE) {
+							printf("[RX][DUP] seq=%u (%u bytes, ignored)\n", frame.seq, frame.len);
+						} else {
+							printf("[RX][UNEXPECTED] seq=%u (%u bytes, ignored)\n", frame.seq, frame.len);
+						}
+					} else {
+						printf("[RX] seq=%u RESPONSE (%u bytes)\n", frame.seq, frame.len);
+					}
 				} else {
+					_proto_unknown_type_frames++;
 					fprintf(stderr, "Received unknown frame type: %u\n", frame.type);
 				}
 			} else if (ret < 0) {
 				fprintf(stderr, "Failed to parse byte: %d\n", ret);
 			}
 		}
+
+		/* When rx-delay is active (and peer hasn't hung up), read at most one chunk per poll */
+		if (_cl_rx_delay > 0 && !expect_hangup) {
+			return;
+		}
+		if (!expect_hangup && (size_t)c < sizeof(rb)) {
+			return;
+		}
 	}
 }
 static void process_read_data(void)
 {
-		if (_cl_proto) {
-		process_proto_read();
+	if (_cl_proto) {
+		process_proto_read(monotonic_now_ms(), 0);
 		return;
 	}
 	unsigned char rb[1024];
@@ -699,74 +915,85 @@ static void process_read_data(void)
 	}
 }
 
-static int process_proto_write(void)
+static int process_proto_write(int64_t now_ms)
 {
 	if (!proto_tx_has_pending(&_proto_tx)) {
-	power_telemetry_t t;
-	t.voltage_mv=12000 + (_proto_tx_seq % 10) * 50;
-	t.current_ma=1500 + (_proto_tx_seq % 5) * 100;
-	t.temp_deci_c= 365 -(_proto_tx_seq % 6) * 100;
-	proto_frame_t frame;
-	frame.version = PROTO_VERSION;
-frame.type = PROTO_TYPE_TELEMETRY;
-frame.seq = _proto_tx_seq;
-	int ret = proto_encode_telemetry(&t, frame.payload, sizeof(frame.payload), &frame.len);
-	if (ret != PROTO_OK) {
-		fprintf(stderr, "Failed to encode telemetry: %d\n", ret);
-		return PROTO_TX_ERR;		
-	}
+		proto_frame_t frame;
+		memset(&frame, 0, sizeof(frame));
+		frame.version = PROTO_VERSION;
+		frame.seq = _proto_tx_seq;
 
-	uint8_t raw[PROTO_MAX_FRAME_LEN];
-	size_t raw_len = 0;
-	ret = proto_encode_frame(&frame, raw, sizeof(raw), &raw_len);
-	if (ret != PROTO_OK) {
-		fprintf(stderr, "Failed to encode frame: %d\n", ret);
-		return PROTO_TX_ERR;	
-	}
-	
+		if (_cl_proto_req) {
+			frame.type = PROTO_TYPE_QUERY;
+			frame.len = 0u;
+		} else {
+			power_telemetry_t t;
+			t.voltage_mv = (uint16_t)(12000 + (_proto_tx_seq % 10) * 50);
+			t.current_ma = (uint16_t)(1500 + (_proto_tx_seq % 5) * 100);
+			t.temp_deci_c = (int16_t)(365 - (_proto_tx_seq % 6) * 100);
+			frame.type = PROTO_TYPE_TELEMETRY;
+			int ret = proto_encode_telemetry(&t, frame.payload, sizeof(frame.payload), &frame.len);
+			if (ret != PROTO_OK) {
+				fprintf(stderr, "Failed to encode telemetry: %d\n", ret);
+				return PROTO_TX_ERR;
+			}
+			_proto_tx_cur_tel = t;
+		}
+
+		uint8_t raw[PROTO_MAX_FRAME_LEN];
+		size_t raw_len = 0u;
+		int ret = proto_encode_frame(&frame, raw, sizeof(raw), &raw_len);
+		if (ret != PROTO_OK) {
+			fprintf(stderr, "Failed to encode frame: %d\n", ret);
+			return PROTO_TX_ERR;
+		}
+
 		if (proto_tx_load(&_proto_tx, raw, raw_len) != 0) {
 			fprintf(stderr, "Failed to load tx buffer\n");
 			return PROTO_TX_ERR;
 		}
-		_proto_tx_cur_tel = t;
 		_proto_tx_cur_len = raw_len;
-	}  /* ← 原本第 710 行的 } 挪到这里才闭合 */
-	
-	size_t written_now = 0;
+	}
+
+	size_t written_now = 0u;
 	int st = proto_tx_flush(&_proto_tx, _fd, NULL, &written_now);
 	_write_count += (long long)written_now;
-	if(st==PROTO_TX_COMPLETE)
-	{
-	printf("[TX] seq=%u V=%u mV I=%u mA T=%.1f C (%zu bytes)\n",
-       _proto_tx_seq, _proto_tx_cur_tel.voltage_mv, _proto_tx_cur_tel.current_ma,
-       _proto_tx_cur_tel.temp_deci_c / 10.0, _proto_tx_cur_len);
-	   if (_cl_tx_detailed) {
-    dump_data(_proto_tx.buf, (int)_proto_tx_cur_len);
-}	
-	_proto_tx_seq++;
-	return PROTO_TX_COMPLETE;
-}
-
-
-else if(st==PROTO_TX_ERR)
-{
-	printf("write failed - errno=%d (%s)\n", errno, strerror(errno));
-	return PROTO_TX_ERR;
-}
-else if(st==PROTO_TX_PENDING)
-{
-	/* Handle pending state if needed */
-	return PROTO_TX_PENDING;
-}
-return st;
+	if (st == PROTO_TX_COMPLETE) {
+		if (_cl_proto_req) {
+			printf("[TX][REQ] seq=%u (%zu bytes, timeout=%d ms)\n",
+				   _proto_tx_seq, _proto_tx_cur_len, _cl_rsp_timeout_ms);
+			if (_cl_tx_detailed) {
+				dump_data(_proto_tx.buf, (int)_proto_tx_cur_len);
+			}
+			if (proto_txn_start_request(&_proto_txn, _proto_tx_seq, now_ms) != 0) {
+				fprintf(stderr, "Failed to start transaction for seq=%u\n", _proto_tx_seq);
+				return PROTO_TX_ERR;
+			}
+		} else {
+			printf("[TX] seq=%u V=%u mV I=%u mA T=%.1f C (%zu bytes)\n",
+				   _proto_tx_seq, _proto_tx_cur_tel.voltage_mv, _proto_tx_cur_tel.current_ma,
+				   _proto_tx_cur_tel.temp_deci_c / 10.0, _proto_tx_cur_len);
+			if (_cl_tx_detailed) {
+				dump_data(_proto_tx.buf, (int)_proto_tx_cur_len);
+			}
+		}
+		_proto_tx_seq++;
+		return PROTO_TX_COMPLETE;
+	} else if (st == PROTO_TX_ERR) {
+		printf("write failed - errno=%d (%s)\n", errno, strerror(errno));
+		return PROTO_TX_ERR;
+	} else if (st == PROTO_TX_PENDING) {
+		return PROTO_TX_PENDING;
+	}
+	return st;
 }
 
 static void process_write_data(void)
 {
 	if (_cl_proto) {
-    process_proto_write();
-    return;
-}
+		process_proto_write(monotonic_now_ms());
+		return;
+	}
 	ssize_t count = 0;
 	size_t actual_write_size = 0;
 	int repeat = (_cl_tx_bytes == 0);
@@ -946,11 +1173,45 @@ int main(int argc, char * argv[])
 {
 	printf("Linux serial test app\n");
 
-	signal(SIGINT, sigint_handler);
-	signal(SIGTERM, sigint_handler);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = sigint_handler;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = 0; /* Do not set SA_RESTART so poll/read/write wake cleanly on SIGINT/SIGTERM */
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
 	atexit(&exit_handler); //does not work for SIGINT/SIGTERM without the previous signal handlers
 
 	process_options(argc, argv);
+
+	/* Offline deterministic replay mode: no serial/PTY device required */
+	if (_cl_replay_path != NULL) {
+		int64_t t0 = monotonic_now_ms();
+		proto_diag_report_t report;
+		if (proto_diag_replay_file(_cl_replay_path,
+								   (size_t)_cl_replay_chunk,
+								   _cl_rx_detailed || _cl_rx_dump,
+								   &report) != 0) {
+			fprintf(stderr, "ERROR: replay failed for '%s': %s\n",
+					_cl_replay_path, strerror(errno));
+			return 1;
+		}
+		report.duration_ms = monotonic_now_ms() - t0;
+		proto_diag_print_summary(stdout, &report);
+		if (_cl_report_path != NULL) {
+			if (proto_diag_write_json(_cl_report_path, &report) != 0) {
+				fprintf(stderr, "ERROR: failed to write report '%s': %s\n",
+						_cl_report_path, strerror(errno));
+				return 1;
+			}
+		}
+		return 0;
+	}
+
+	if (_cl_proto_req && _cl_no_rx) {
+		fprintf(stderr, "ERROR: --proto-req cannot be combined with -r/--no-rx\n");
+		return 1;
+	}
 
 	int wait_time = _cl_tx_wait;
 
@@ -1016,8 +1277,23 @@ int main(int argc, char * argv[])
 	if (_cl_proto) {
 		proto_tx_init(&_proto_tx);
 		proto_parser_init(&_proto_parser);
+		if (_cl_proto_req) {
+			if (proto_txn_init(&_proto_txn, _cl_rsp_timeout_ms) != 0) {
+				fprintf(stderr, "ERROR: failed to init transaction manager (timeout=%d ms)\n",
+						_cl_rsp_timeout_ms);
+				return 1;
+			}
+		}
+		if (_cl_save_raw_path != NULL) {
+			_save_raw_fp = fopen(_cl_save_raw_path, "wb");
+			if (_save_raw_fp == NULL) {
+				fprintf(stderr, "ERROR: failed to open --save-raw '%s': %s\n",
+						_cl_save_raw_path, strerror(errno));
+				return 1;
+			}
+		}
 	}
-	struct pollfd serial_poll={0};
+	struct pollfd serial_poll = {0};
 	serial_poll.fd = _fd;
 	if (!_cl_no_rx) {
 		serial_poll.events |= POLLIN;
@@ -1047,48 +1323,101 @@ int main(int argc, char * argv[])
 	last_read = start_time;
 	last_write = start_time;
 
+	int64_t start_ms = timespec_to_ms(&start_time);
+	/* In --proto-req mode, send request 0 immediately at t=0 and apply -a delay between transactions */
+	_proto_last_tx_done_ms = _cl_proto_req ? (start_ms - _cl_tx_delay) : start_ms;
+
+	const char *exit_reason = "normal";
+	int peer_hangup = 0;
+	int io_error = 0;
+
 	if (_cl_tx_wait)
 		serial_poll.events &= ~POLLOUT;
 
-	while (!(_cl_no_rx && _cl_no_tx) && !sigint_received ) {
+	while (!(_cl_no_rx && _cl_no_tx) && !sigint_received) {
 		struct timespec current;
 		int poll_timeout_ms = 1000;
-		if (_cl_proto)
-		{
-			struct timespec now;
-			clock_gettime(CLOCK_MONOTONIC, &now);
+		if (_cl_proto) {
+			int64_t now_ms = monotonic_now_ms();
+
+			if (_cl_proto_req) {
+				uint8_t to_seq = 0;
+				if (proto_txn_check_timeout(&_proto_txn, now_ms, &to_seq) == 1) {
+					printf("[TIMEOUT] seq=%u (after %d ms)\n", to_seq, _cl_rsp_timeout_ms);
+					_proto_last_tx_done_ms = now_ms;
+					if (_cl_error_on_timeout) {
+						exit_reason = "timeout_error";
+						break;
+					}
+				}
+
+				if (_cl_req_count > 0 &&
+					_proto_txn.stats.requests_sent >= (uint64_t)_cl_req_count &&
+					!proto_tx_has_pending(&_proto_tx)) {
+					if (proto_txn_can_send(&_proto_txn)) {
+						if (_cl_rx_time == 0) {
+							exit_reason = "req_count_done";
+							break;
+						}
+						_cl_no_tx = 1;
+					}
+				}
+			}
+
+			/* Dynamically arm POLLOUT only when TX actually has work to do */
 			if (_cl_no_tx || _cl_tx_wait) {
-    serial_poll.events &= ~POLLOUT;
-}
-else if(proto_tx_has_pending(&_proto_tx))
-{
-	serial_poll.events |= POLLOUT;
-}
+				serial_poll.events &= ~POLLOUT;
+				if (_cl_tx_wait > 0) {
+					int64_t wait_end_ms = start_ms + (int64_t)_cl_tx_wait * 1000;
+					clamp_poll_timeout(&poll_timeout_ms, wait_end_ms - now_ms);
+				}
+			} else if (proto_tx_has_pending(&_proto_tx)) {
+				serial_poll.events |= POLLOUT;
+			} else if (_cl_proto_req &&
+					   (!proto_txn_can_send(&_proto_txn) ||
+						(_cl_req_count > 0 && _proto_txn.stats.requests_sent >= (uint64_t)_cl_req_count))) {
+				serial_poll.events &= ~POLLOUT;
+			} else if (_cl_tx_delay > 0) {
+				int64_t elapsed = now_ms - _proto_last_tx_done_ms;
+				if (elapsed >= _cl_tx_delay) {
+					serial_poll.events |= POLLOUT;
+				} else {
+					serial_poll.events &= ~POLLOUT;
+					clamp_poll_timeout(&poll_timeout_ms, (int64_t)_cl_tx_delay - elapsed);
+				}
+			} else {
+				serial_poll.events |= POLLOUT;
+			}
 
-else if (_cl_tx_delay) {
-	int ms_since_last_write = diff_ms(&now, &last_write);
-	if (ms_since_last_write >=_cl_tx_delay) {
-		serial_poll.events |= POLLOUT;
-	}
-	else{
-		serial_poll.events &= ~POLLOUT;
-		int remain = _cl_tx_delay - ms_since_last_write;
-		if (remain < poll_timeout_ms) {
-			poll_timeout_ms = remain;
-}
-	}
-}
+			/* Clamp poll timeout to in-flight request deadline (CLOCK_MONOTONIC) */
+			if (_cl_proto_req) {
+				int txn_rem = proto_txn_next_timeout_ms(&_proto_txn, now_ms);
+				if (txn_rem >= 0) {
+					clamp_poll_timeout(&poll_timeout_ms, txn_rem);
+				}
+			}
 
-else {
-    serial_poll.events |= POLLOUT;
-}
+			/* Clamp poll timeout to monotonic ms -o / -i deadlines (fixes whole-second truncation) */
+			if (_cl_tx_time > 0 && !_cl_tx_wait) {
+				int64_t tx_end_ms = start_ms + ((int64_t)wait_time + _cl_tx_time) * 1000;
+				clamp_poll_timeout(&poll_timeout_ms, tx_end_ms - now_ms);
+			}
+			if (_cl_rx_time > 0) {
+				int64_t rx_end_ms = start_ms + (int64_t)_cl_rx_time * 1000;
+				clamp_poll_timeout(&poll_timeout_ms, rx_end_ms - now_ms);
+			}
 		}
+
 		int retval = poll(&serial_poll, 1, poll_timeout_ms);
 
 		clock_gettime(CLOCK_MONOTONIC, &current);
+		int64_t cur_ms = timespec_to_ms(&current);
 
 		if (_cl_tx_wait) {
-			if (diff_s(&current, &start_time) >= _cl_tx_wait) {
+			int wait_done = _cl_proto
+				? (cur_ms - start_ms >= (int64_t)_cl_tx_wait * 1000)
+				: (diff_s(&current, &start_time) >= _cl_tx_wait);
+			if (wait_done) {
 				_cl_tx_wait = 0;
 				_cl_no_tx = 0;
 				serial_poll.events |= POLLOUT;
@@ -1107,43 +1436,82 @@ else {
 					_proto_poll_eintr++;
 				}
 				if (sigint_received) {
+					exit_reason = "sigint";
 					break;
 				}
 				continue;
 			}
 			perror("poll()");
+			io_error = 1;
+			exit_reason = "io_error";
 			break;
-		} else if (retval) {
+		}
+
+		/* Check request deadline BEFORE handling RX so responses arriving at/after deadline settle as LATE */
+		if (_cl_proto_req) {
+			uint8_t to_seq = 0;
+			if (proto_txn_check_timeout(&_proto_txn, cur_ms, &to_seq) == 1) {
+				printf("[TIMEOUT] seq=%u (after %d ms)\n", to_seq, _cl_rsp_timeout_ms);
+				_proto_last_tx_done_ms = cur_ms;
+				if (_cl_error_on_timeout) {
+					exit_reason = "timeout_error";
+					break;
+				}
+			}
+		}
+
+		if (retval > 0) {
 			if (serial_poll.revents & POLLIN) {
-				if (_cl_rx_delay) {
-					// only read if it has been rx-delay ms
-					// since the last read
-					if (diff_ms(&current, &last_read) > _cl_rx_delay) {
-						process_read_data();
+				int has_hangup = (serial_poll.revents & POLLHUP) != 0;
+				if (_cl_proto) {
+					if (!_cl_rx_delay || has_hangup || diff_ms(&current, &last_read) > _cl_rx_delay) {
+						process_proto_read(cur_ms, has_hangup);
 						last_read = current;
 					}
 				} else {
-					process_read_data();
-					last_read = current;
+					if (_cl_rx_delay) {
+						// only read if it has been rx-delay ms
+						// since the last read
+						if (diff_ms(&current, &last_read) > _cl_rx_delay) {
+							process_read_data();
+							last_read = current;
+						}
+					} else {
+						process_read_data();
+						last_read = current;
+					}
 				}
 			}
 
 			if (_cl_proto && (serial_poll.revents & (POLLERR | POLLHUP | POLLNVAL))) {
 				fprintf(stderr, "%s: poll error/hangup (revents=0x%x), exiting.\n",
-					_cl_port, (unsigned int)serial_poll.revents);
+						_cl_port, (unsigned int)serial_poll.revents);
+				peer_hangup = 1;
+				exit_reason = "peer_hangup";
 				break;
 			}
 
 			if (serial_poll.revents & POLLOUT) {
 				if (_cl_proto) {
-					int can_write = proto_tx_has_pending(&_proto_tx) ||
-						(_cl_tx_delay <= 0) ||
-						(diff_ms(&current, &last_write) >= _cl_tx_delay);
+					int can_write = proto_tx_has_pending(&_proto_tx);
+					if (!can_write && !_cl_no_tx && !_cl_tx_wait) {
+						int req_ok = !_cl_proto_req ||
+							(proto_txn_can_send(&_proto_txn) &&
+							 (_cl_req_count == 0 || _proto_txn.stats.requests_sent < (uint64_t)_cl_req_count));
+						int delay_ok = (_cl_tx_delay <= 0) ||
+							((cur_ms - _proto_last_tx_done_ms) >= _cl_tx_delay);
+						can_write = req_ok && delay_ok;
+					}
 					if (can_write) {
-						int st = process_proto_write();
+						int st = process_proto_write(cur_ms);
 						if (st == PROTO_TX_COMPLETE) {
 							last_write = current;
+							if (!_cl_proto_req) {
+								_proto_last_tx_done_ms = cur_ms;
+							}
 						} else if (st == PROTO_TX_ERR) {
+							io_error = 1;
+							exit_reason = "io_error";
 							break;
 						}
 					}
@@ -1164,7 +1532,8 @@ else {
 		}
 
 		// Has it been at least a second since we reported a timeout? Have we ever reported a timeout?
-		if ((diff_ms(&current, &last_timeout) > 1000) || (diff_ms(&last_timeout, &start_time) == 0)) {
+		if (!_cl_proto_req &&
+			((diff_ms(&current, &last_timeout) > 1000) || (diff_ms(&last_timeout, &start_time) == 0))) {
 			int rx_timeout, tx_timeout;
 
 			// Has it been over two seconds since we transmitted or received data?
@@ -1197,7 +1566,7 @@ else {
 					if (_cl_error_on_timeout) {
 						printf(" Exiting due to timeout.\n");
 						exit(-ETIMEDOUT);
-				}
+					}
 				}
 				printf("\n");
 				last_timeout = current;
@@ -1212,8 +1581,11 @@ else {
 		}
 
 		if (_cl_tx_time && !_cl_tx_wait) {
-			if (current.tv_sec - start_time.tv_sec >= wait_time &&
-				current.tv_sec - start_time.tv_sec - wait_time >= _cl_tx_time ) {
+			int tx_expired = _cl_proto
+				? ((cur_ms - start_ms) >= ((int64_t)wait_time + _cl_tx_time) * 1000)
+				: (current.tv_sec - start_time.tv_sec >= wait_time &&
+				   current.tv_sec - start_time.tv_sec - wait_time >= _cl_tx_time);
+			if (tx_expired) {
 				_cl_tx_time = 0;
 				_cl_no_tx = 1;
 				serial_poll.events &= ~POLLOUT;
@@ -1222,7 +1594,10 @@ else {
 		}
 
 		if (_cl_rx_time) {
-			if (current.tv_sec - start_time.tv_sec >= _cl_rx_time) {
+			int rx_expired = _cl_proto
+				? ((cur_ms - start_ms) >= (int64_t)_cl_rx_time * 1000)
+				: (current.tv_sec - start_time.tv_sec >= _cl_rx_time);
+			if (rx_expired) {
 				_cl_rx_time = 0;
 				_cl_no_rx = 1;
 				serial_poll.events &= ~POLLIN;
@@ -1231,13 +1606,46 @@ else {
 		}
 	}
 
+	if (sigint_received && strcmp(exit_reason, "normal") == 0) {
+		exit_reason = "sigint";
+	}
+
 	printf("Terminating ...\n");
-	tcdrain(_fd);
+	if (!sigint_received && !peer_hangup && !io_error) {
+		tcdrain(_fd);
+	}
 	if (_cl_proto) {
 		proto_parser_finish(&_proto_parser);
+		if (_save_raw_fp != NULL) {
+			fflush(_save_raw_fp);
+			fclose(_save_raw_fp);
+			_save_raw_fp = NULL;
+		}
 	}
 	dump_serial_port_stats();
+	if (_cl_proto) {
+		proto_diag_report_t report;
+		populate_proto_diag_report(&report, exit_reason, monotonic_now_ms() - start_ms);
+		proto_diag_print_summary(stdout, &report);
+		if (_cl_report_path != NULL) {
+			if (proto_diag_write_json(_cl_report_path, &report) != 0) {
+				fprintf(stderr, "ERROR: failed to write report '%s': %s\n",
+						_cl_report_path, strerror(errno));
+				io_error = 1;
+			}
+		}
+	}
 	set_modem_lines(_fd, 0, TIOCM_LOOP); //seems not to be relevant for RTS reset
+
+	if (_cl_proto) {
+		if (io_error) {
+			return 1;
+		}
+		if (strcmp(exit_reason, "timeout_error") == 0) {
+			return 2;
+		}
+		return 0;
+	}
 
 	return compute_error_count();
 }
