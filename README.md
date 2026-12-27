@@ -1,109 +1,133 @@
-# linux-serial-test
+# Linux 设备通信故障复现与协议诊断工具（基于 `linux-serial-test`）
 
-# Linux Serial Test Application
+本项目基于上游开源仓库 [`cbrake/linux-serial-test`](https://github.com/cbrake/linux-serial-test)（固定基线 commit `6a28493`，MIT 许可证），在**保持上游默认串口测试模式 100% 兼容**的前提下，扩展了完整的自定义二进制帧协议、非阻塞 I/O、单调时钟请求/应答事务管理、原始流抓取与离线重放、分类 JSON 诊断报告以及自动化 PTY 故障回归链路。
 
-# Compiling
+- **协议规范**：[docs/protocol.md](docs/protocol.md)
+- **v1.0 首版与硬件回环证据**：[docs/v1-regression.md](docs/v1-regression.md)
+- **核心原理、避坑点与 5 分钟面试讲解定稿**：[docs/interview-5min-guide.md](docs/interview-5min-guide.md)
 
-This is a very simple program -- there are several ways to compile it on Linux:
+---
 
-## directly using GCC
+## 1. 上游代码与个人新增划分
 
-`gcc -o linux-serial-test linux-serial-test.c`
+| 类别 | 文件 | 说明 |
+| --- | --- | --- |
+| **上游基线** | `linux-serial-test.c`（原始串口配置/收发/统计框架）、`LICENSES/`、`angstrom.cmake` | 保持默认不加 `--proto` 时原生行为完全兼容 |
+| **个人新增：纯协议层（零 OS 依赖）** | `crc16.h/.c`、`protocol.h/.c`、`docs/protocol.md` | 7 字段大端二进制帧协议、CRC-16/CCITT-FALSE（`"123456789"` → `0x29B1`）、逐字段编解码（含负温度补码）、5 状态增量字节流解析器、`AA AA 55` 重同步、流结束截断收口 `proto_parser_finish()` |
+| **个人新增：非阻塞 I/O 层** | `proto_io.h/.c` | 非阻塞发送待发缓冲区（`buf/len/offset`）、短写续发、`EAGAIN`/`EWOULDBLOCK`、`EINTR` 重试、可注入 `proto_write_fn` 写回调 |
+| **个人新增：事务管理层** | `proto_txn.h/.c` | `CLOCK_MONOTONIC` 毫秒截止时间、单在途请求状态机（`IDLE`/`WAITING_RSP`）、256 字节 `seq_state` 历史表、正常/超时/迟到/重复/无关 5 分类与 RTT 统计 |
+| **个人新增：诊断与离线重放层** | `proto_diag.h/.c` | 终端分类摘要、结构化 JSON 诊断报告（`--report`）、原始二进制捕获离线确定性重放（`--replay` / `--replay-chunk`） |
+| **个人最小侵入集成** | `linux-serial-test.c`、`CMakeLists.txt` | 新增 `--proto` / `--proto-req` / `--rsp-timeout` / `--req-count` / `--save-raw` / `--replay` / `--report`；动态挂摘 `POLLOUT` 消除忙等；`CLOCK_MONOTONIC` 毫秒级 `-o`/`-i`；`POLLIN` 先于 `POLLHUP` 排空与 `sigaction`/`atexit` 资源清理；ASan+UBSan 构建选项 |
+| **个人新增：自动化测试与回归** | `tests/test_*.c`（6 组 C 单测）、`tests/gen_fault_cases.c`、`tests/fixtures/01~05*.bin`、`tests/pty_fault_responder.py`、`tests/run_regression.py` | 严格 `-Wall -Wextra -Werror` + ASan/UBSan 单元测试、可脚本化 PTY 故障注入对端与一键 8 阶段自动回归 |
 
-## Using CMake
+---
 
-- `cmake ./`
-- `make`
+## 2. 构建与一键自动化回归
 
-# Usage
+执行目录：`linux-serial-test/`
 
-```
-Usage: linux-serial-test [OPTION]
+### 2.1 标准构建与 Sanitizer 构建
 
-  -h, --help
-  -b, --baud               Baud rate, 115200, etc (115200 is default)
-  -p, --port               Port (/dev/ttyS0, etc) (must be specified)
-  -d, --divisor            UART Baud rate divisor (can be used to set custom baud rates)
-  -R, --rx_dump            Dump Rx data (ascii, raw)
-  -T, --detailed_tx        Detailed Tx data
-  -s, --stats              Dump serial port stats every 5s
-  -S, --stop-on-err        Stop program if we encounter an error
-  -y, --single-byte        Send specified byte to the serial port
-  -z, --second-byte        Send another specified byte to the serial port
-  -c, --rts-cts            Enable RTS/CTS flow control
-  -B, --2-stop-bit         Use two stop bits per character
-  -P, --parity             Use parity bit (odd, even, mark, space)
-  -k, --loopback           Use internal hardware loop back
-  -K, --write-follow       Write follows the read count (can be used for multi-serial loopback)
-  -e, --dump-err           Display errors
-  -r, --no-rx              Don't receive data (can be used to test flow control)
-                           when serial driver buffer is full
-  -t, --no-tx              Don't transmit data
-  -l, --rx-delay           Delay between reading data (ms) (can be used to test flow control)
-  -a, --tx-delay           Delay between writing data (ms)
-  -w, --tx-bytes           Number of bytes for each write (default is to repeatedly write 1024 bytes
-                           until no more are accepted)
-  -q, --rs485              Enable RS485 direction control on port, and set delay from when TX is
-                           finished and RS485 driver enable is de-asserted. Delay is specified in
-                           bit times. To optionally specify a delay from when the driver is enabled
-                           to start of TX use 'after_delay.before_delay' (-q 1.1)
-  -Q, --rs485_rts          Deassert RTS on send, assert after send. Omitting -Q inverts this logic.
-  -o, --tx-time            Number of seconds to transmit for (defaults to 0, meaning no limit)
-  -i, --rx-time            Number of seconds to receive for (defaults to 0, meaning no limit)
-  -A, --ascii              Output bytes range from 32 to 126 (default is 0 to 255)
-  -I, --rx-timeout         Receive timeout
-  -O, --tx-timeout         Transmission timeout
-  -W, --tx-wait            Number of seconds to wait before to transmit (defaults to 0, meaning no wait)
-  -Z, --error-on-timeout   Treat timeouts as errors
-  -n, --no-icount          Do not request driver for counts of input serial line interrupts (TIOCGICOUNT)
-  -f, --flush-buffers      Flush RX and TX buffers before starting
+```bash
+# 标准构建（自研 5 个 C 模块强制开启 -Wall -Wextra -Werror）
+cmake -S . -B build && cmake --build build
+
+# ASan + UBSan 调试构建
+cmake -S . -B build-asan -DENABLE_SANITIZERS=ON && cmake --build build-asan
 ```
 
+> 提示：在 GDB 下调试 `build-asan/linux-serial-test` 时，因 LeakSanitizer 与 `ptrace` 互斥，需加环境变量 `ASAN_OPTIONS=detect_leaks=0 gdb ./build-asan/linux-serial-test`。
 
-# Examples
+### 2.2 一键运行全部 8 阶段回归（推荐）
 
-## Stress test a connection
+```bash
+python3 tests/run_regression.py
+```
 
-    linux-serial-test -s -e -p /dev/ttyO0 -b 3000000
+覆盖内容：
+1. CMake 标准构建 + ASan/UBSan 双构建
+2. 全部 6 组 C 单元测试（`-Wall -Wextra -Werror -fsanitize=address,undefined`：`test_crc16`、`test_protocol`、`test_parser`、`test_proto_io`、`test_proto_txn`、`test_proto_diag`）
+3. 离线 `--replay` 回归（5 组故障 `.bin` × 分片大小 `1 / 3 / 64` 字节 = 15 组全校验）
+4. 实时 PTY 故障注入（`01`～`05`）+ `--save-raw` 原始字节抓包与离线 `--replay` 逐字段一致性校验
+5. 实时 PTY `--proto-req` 混合故障对端回归（正常应答 / 超时 / 迟到旧包不误完成新请求 / 重复应答 / 未知序号 / 垃圾前缀 / 坏 CRC / 坏版本 / 坏长度 / 3 字节慢分片）
+6. 对端中途断开 `POLLHUP` 快速退出与 `SIGINT` 优雅退出 + ASan/LSan 零泄漏验证
+7. `strace -c` 系统调用统计校验（确认等待应答与等待间隔期间零 `POLLOUT` 忙等）
+8. `--proto` 毫秒级 `-o 1 -a 400` 移相稳定性 + 上游原生非 `--proto` 模式兼容性回归
 
-This will send full bandwidth data with a counting pattern on the TX signal.
-On any data received on RX, the program will look for a counting pattern and
-report any missing data in the pattern. This test can be done using a loopback
-cable.
+---
 
-## Test flow control
+## 3. 常用命令示例
 
-    linux-serial-test -s -e -p /dev/ttyO0 -c -l 250
+### 3.1 离线重放固定故障样本并导出 JSON 诊断报告（无需串口/PTY）
 
-This enables RTS/CTS flow control and sends a counting pattern on the TX signal.
-Reads are delayed by 250ms between reads, which will cause the buffer to fill up
-and start using flow control. As before any missing data in the pattern is
-reported, and if flow control is working correctly there should be none.
+```bash
+./build/linux-serial-test \
+  --replay tests/fixtures/03_garbage_badcrc_recover.bin \
+  --replay-chunk 3 \
+  --report /tmp/diag_03.json
+```
 
-This test can be done using a loopback cable, or by running the program on both
-ends of the connection. For a two-port solution invoke the following command on
-the receiver side:
+### 3.2 PTY 实时请求-应答故障注入演练（2 个终端）
 
-    linux-serial-test -s -e -p /dev/ttyO1 -t -c -l 250
+```bash
+# 终端 1：创建 PTY 虚拟串口对（记下输出的两个 /dev/pts/X 与 /dev/pts/Y）
+socat -d -d pty,raw,echo=0 pty,raw,echo=0
 
-and on the transmitter side:
+# 终端 2：启动脚本化故障对端（在 /dev/pts/Y 上注入超时/迟到/重复/坏包/分片）
+python3 tests/pty_fault_responder.py --port /dev/pts/Y --scenario mixed_diag
 
-    linux-serial-test -s -e -p /dev/ttyO0 -r -c
+# 终端 3：运行协议诊断客户端（在 /dev/pts/X 上发 6 个单在途请求，抓原始流并输出 JSON 报告）
+./build/linux-serial-test -p /dev/pts/X -m -n \
+  --proto-req --rsp-timeout 250 --req-count 6 -a 50 \
+  --save-raw /tmp/capture.bin --report /tmp/mixed_diag.json
+```
 
-## Stress test that can be used in a script
+事后脱离 PTY 用同一份捕获文件 100% 复现解析统计：
 
-    linux-serial-test -s -e -p /dev/ttyO0 -b 115200 -o 5 -i 7
+```bash
+./build/linux-serial-test --replay /tmp/capture.bin --replay-chunk 3
+```
 
-This transmits for five seconds and receives for seven seconds, after which it
-will exit. The exit code will be zero if the number of received bytes matched
-the number of transmitted bytes and the received pattern was correct, so this
-can be used as part of an automated test script.
+### 3.3 `strace` 核验无 `POLLOUT` 忙等
 
-## Output a pattern where you can easily verify baud rate with scope:
+```bash
+strace -c ./build/linux-serial-test -p /dev/pts/X -m -n \
+  --proto-req --rsp-timeout 300 --req-count 2 -a 100
+```
 
-    linux-serial-test -y 0x55 -z 0x0 -p /dev/ttyO0 -b 3000000
+---
 
-This outputs 10 bits that are easy to measure, and then multiply by 10
-in your head to get baud rate.
+## 4. 新增命令行选项一览
 
-![verify baud rate](https://github.com/cbrake/linux-serial-test/blob/master/measure-baud-rate-example.png)
+| 选项 | 说明 |
+| --- | --- |
+| `--proto` | 启用自定义二进制帧协议模式（遥测发帧 + 增量解析） |
+| `--proto-req` | 启用单在途 `QUERY`/`RESPONSE` 事务模式（隐含 `--proto`） |
+| `--rsp-timeout <ms>` | 设置 `--proto-req` 应答超时时间（毫秒，默认 `500`，必须 `> 0`） |
+| `--req-count <n>` | `--proto-req` 发送并结算 `N` 个请求后自动退出（默认 `0` 不限） |
+| `--report <path>` | 将结构化 JSON 分类诊断报告写入指定路径 |
+| `--save-raw <path>` | 将串口/PTY 接收到的原始字节落盘，用于离线确定性重放 |
+| `--replay <path>` | 离线读取二进制捕获/样例文件运行协议解析与诊断报告（无需 `-p`） |
+| `--replay-chunk <n>` | 离线重放每次喂入的块大小（默认 `64` 字节） |
+
+---
+
+## 5. 验证边界与实测证据声明
+
+1. **离线单测与 PTY 回归（100% 自动化可复现）**：验证协议编解码、CRC-16、字节流重同步、非阻塞短写/`EAGAIN`/`EINTR`、`poll()` 无忙等、`CLOCK_MONOTONIC` 超时/迟到/重复应答隔离、`POLLHUP`/`SIGINT` 退出与 ASan/UBSan 零内存错误。PTY **不替代**真实 UART 的波特率偏差、时钟漂移与电气噪声测试。
+2. **真实物理串口硬件回环（已实测）**：在 USB 转 TTL（`cdc_acm` `/dev/ttyACM0`，115200 bps，短接 `TXD ↔ RXD`）上完成 `--proto` 连续 4 帧（60 B）收发，观测到 15 B 帧被硬件自然拆成 15 次单字节 `read()`，增量状态机跨 60 次分片读取零错误拼包（详见 [docs/v1-regression.md](docs/v1-regression.md#L76-L99)）。
+3. **STM32F103C8T6 双机联调（硬件选做项）**：本仓库已具备完整的二进制帧收发与故障诊断能力；接入 STM32 发帧联调时直接使用 `--proto` / `--proto-req` 指向 `/dev/ttyUSB0` 或 `/dev/ttyACM0` 即可，不阻塞后续项目推进。
+
+---
+
+## 6. 上游原生用法参考（`cbrake/linux-serial-test`）
+
+不加 `--proto` / `--proto-req` / `--replay` 时，程序保持上游原生串口压力测试行为：
+
+```bash
+# 上游默认模式双端 PTY 回环示例
+./build/linux-serial-test -p /dev/pts/RX -b 115200 -m -n -t -i 3
+./build/linux-serial-test -p /dev/pts/TX -b 115200 -m -n -r -w 64 -a 400 -o 2
+```
+
+完整参数列表可通过 `./build/linux-serial-test --help` 查看。许可证遵循上游 MIT 协议（见 `LICENSES/`）。
