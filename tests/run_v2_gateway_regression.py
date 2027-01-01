@@ -563,7 +563,12 @@ def stage8_arm64_cross_compile_and_qemu() -> None:
 
     arm_gcc = user_tcs[0] if user_tcs else "aarch64-linux-gnu-gcc"
     sysroot = run_cmd([arm_gcc, "--print-sysroot"]).stdout.strip()
-    if not sysroot or not os.path.isdir(sysroot):
+    if (
+        not sysroot
+        or sysroot == "/"
+        or not os.path.isdir(sysroot)
+        or not os.path.exists(os.path.join(sysroot, "lib", "ld-linux-aarch64.so.1"))
+    ):
         sysroot = "/usr/aarch64-linux-gnu"
 
     arm_tests = [
