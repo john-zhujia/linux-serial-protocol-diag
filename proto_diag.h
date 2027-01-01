@@ -8,6 +8,10 @@
 #include "proto_io.h"
 #include "proto_txn.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct {
     const char *mode;         /* "telemetry" | "request_response" | "replay" */
     const char *source;       /* 串口设备路径或离线重放文件路径 */
@@ -45,5 +49,9 @@ int proto_diag_replay_file(const char *path,
                            size_t chunk_size,
                            int verbose,
                            proto_diag_report_t *report);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PROTO_DIAG_H */

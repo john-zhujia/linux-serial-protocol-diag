@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef enum {
     PROTO_TXN_IDLE = 0,        /* 无在途请求，可以发新请求 */
     PROTO_TXN_WAITING_RSP = 1  /* 已有 1 个在途请求，等待对应 seq 的 RESPONSE */
@@ -58,5 +62,9 @@ int proto_txn_on_response(proto_txn_t *txn, uint8_t seq, int64_t now_ms, int64_t
  * - 未超时返回剩余毫秒数（上限可截断到 INT32_MAX）
  */
 int proto_txn_next_timeout_ms(const proto_txn_t *txn, int64_t now_ms);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PROTO_TXN_H */

@@ -168,3 +168,29 @@
 
 10. **Q：如果面试官现场让你加一个小需求，比如“给请求加最大重传次数 `--max-retries`”怎么改？**
     - **答**：在 `proto_txn_t` 里加 `retry_count` 和 `max_retries`：发生超时时如果 `retry_count < max_retries`，不递增 `_proto_tx_seq`、不标 `TIMED_OUT`，而是用原 `pending_seq` 重装帧重发并刷新 `deadline_ms`；只有超过 `max_retries` 才真正结转为最终超时并切回 `IDLE`。整个改动局限于 `proto_txn` 和 `process_proto_write`，不影响解析器和报告框架。
+
+
+---
+
+## 五、项目一 v2 升级精学：C++17 `epoll` 守护网关、慢客户端隔离、IPC 与 ARM64
+
+### 1. v2 架构分层（C99 零开销核心 + C++17 现代服务层）
+```text
+             ┌───────────────────────────────────────────────────────┐
+             │  EpollReactor (epoll + timerfd + signalfd, 单线程零锁)  │
+             └───────┬───────────────────┬──────────────────┬────────┘
+                     │                   │                  │
+        ┌────────────▼────────┐  ┌───────▼──────────┐  ┌────▼─────────────┐
+        │ Serial/PTY fd       │  │ TCP Multi-Client │  │ Unix Socket IPC  │
+        │ extern "C" 复用     │  │ Observer 广播 +  │  │ serial-diag-ctl  │
+        │ protocol/proto_txn  │  │ Strategy 慢端隔离 │  │ STATUS/QUERY/    │
+        │ (修复 TTY VMIN=0坑) │  │ 动态挂摘 EPOLLOUT│  │ SHUTDOWN + VmRSS │
+        └─────────────────────┘  └──────────────────┘  └──────────────────┘
+```
+
+### 2. v2 面试必考 5 个硬核新坑点（直接对标影石/卓驭/WYZE/零零/大漠大）
+1. **为什么同时用 `epoll` + `timerfd` + `signalfd`？** 利用 Linux “一切皆文件”思想，将定时器超时和 `SIGINT/SIGTERM` 统一转为同步可读事件，避开异步信号安全限制；`strace -c` 实测 1 s 空闲仅 **6 次 `epoll_wait`**，`signalfd` 收到 `SIGINT` 后 **15.5 ms** 优雅落盘并 RAII `unlink` 套接字。
+2. **实测踩过的 Linux 串口经典大坑（TTY `VMIN=0, VTIME=0`）**：在普通 socket/pipe 上 `read() == 0` 代表对端关闭 EOF；但在 Linux TTY/PTY 设 `VMIN=0, VTIME=0` 后，读缓冲排空时 `read()` 同样返回 `0`（不返回 `-1/EAGAIN`）！我们在 `start()` 用 `isatty()` 区分设备类型，TTY 下 `read()==0` 视为排空返回，真实挂断只看 `EPOLLHUP` 或 `errno == EIO`。
+3. **慢客户端背压隔离（Strategy 模式 + 保半帧完整性）**：每个 TCP 客户端独立有界发送缓冲与 `front_offset`，动态挂摘 `EPOLLOUT` + `MSG_NOSIGNAL` 防 `SIGPIPE` 杀进程；满缓冲时按策略执行 `drop-oldest`（若队头已发半截 `front_offset > 0` 绝不丢队头，防破坏 TCP 字节流）或 `disconnect`。压测实测快客户端 **800/800 零丢帧**，慢客户端被精准隔离。
+4. **C++17 RAII 与跨语言边界**：`UniqueFd` 禁拷贝仅移动（Rule of Five + `std::exchange`）杜绝 double-close；C 头文件统一加 `extern "C"` 防 C++ name mangling 链接错；处理 x86_64 `struct epoll_event` 的 `__attribute__((packed))` 字段先按值拷贝再入容器。
+5. **ARM64 交叉编译验证**：通过 `cmake/toolchain-aarch64.cmake` 自动发现 `aarch64` 工具链，零警告编出 4 个 `ARM aarch64` ELF 二进制，并配套 `deploy/serial-diagd.service`（含 `MemoryMax=64M`、`RuntimeDirectory`、`KillSignal=SIGTERM`）。

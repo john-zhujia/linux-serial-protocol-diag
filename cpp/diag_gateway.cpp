@@ -1,0 +1,819 @@
+#include "diag_gateway.hpp"
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sstream>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <termios.h>
+#include <unistd.h>
+
+namespace serial_diag {
+
+namespace {
+
+class DropOldestPolicy final : public ISlowClientPolicy {
+public:
+    const char *name() const noexcept override { return "drop-oldest"; }
+    BackpressureAction apply(std::deque<std::vector<uint8_t>> &queue,
+                             size_t &queued_bytes,
+                             size_t incoming_bytes,
+                             size_t max_bytes,
+                             uint64_t &dropped_frames_out) const override {
+        if (incoming_bytes > max_bytes) {
+            ++dropped_frames_out;
+            return BackpressureAction::DroppedOldest;
+        }
+        bool dropped = false;
+        // Preserve front item if partially transmitted (caller enforces offset==0 check if needed);
+        // drop oldest complete unsent items first.
+        while (!queue.empty() && queued_bytes + incoming_bytes > max_bytes) {
+            queued_bytes -= queue.front().size();
+            queue.pop_front();
+            ++dropped_frames_out;
+            dropped = true;
+        }
+        return dropped ? BackpressureAction::DroppedOldest : BackpressureAction::Accept;
+    }
+};
+
+class DisconnectSlowPolicy final : public ISlowClientPolicy {
+public:
+    const char *name() const noexcept override { return "disconnect"; }
+    BackpressureAction apply(std::deque<std::vector<uint8_t>> & /*queue*/,
+                             size_t &queued_bytes,
+                             size_t incoming_bytes,
+                             size_t max_bytes,
+                             uint64_t & /*dropped_frames_out*/) const override {
+        if (queued_bytes + incoming_bytes > max_bytes) {
+            return BackpressureAction::DisconnectClient;
+        }
+        return BackpressureAction::Accept;
+    }
+};
+
+speed_t baud_to_speed(int baud) {
+    switch (baud) {
+        case 9600:   return B9600;
+        case 19200:  return B19200;
+        case 38400:  return B38400;
+        case 57600:  return B57600;
+        case 115200: return B115200;
+#ifdef B230400
+        case 230400: return B230400;
+#endif
+#ifdef B460800
+        case 460800: return B460800;
+#endif
+#ifdef B921600
+        case 921600: return B921600;
+#endif
+        default:     return B115200;
+    }
+}
+
+double compute_percentile(const std::vector<int64_t> &samples, double p) {
+    if (samples.empty()) return -1.0;
+    std::vector<int64_t> sorted = samples;
+    std::sort(sorted.begin(), sorted.end());
+    double idx = (p / 100.0) * static_cast<double>(sorted.size() - 1);
+    size_t lo = static_cast<size_t>(std::floor(idx));
+    size_t hi = static_cast<size_t>(std::ceil(idx));
+    if (lo == hi) return static_cast<double>(sorted[lo]);
+    double frac = idx - static_cast<double>(lo);
+    return static_cast<double>(sorted[lo]) * (1.0 - frac) + static_cast<double>(sorted[hi]) * frac;
+}
+
+std::string json_escape(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:   out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::unique_ptr<ISlowClientPolicy> make_slow_client_policy(SlowPolicyKind kind) {
+    if (kind == SlowPolicyKind::DisconnectSlow) {
+        return std::make_unique<DisconnectSlowPolicy>();
+    }
+    return std::make_unique<DropOldestPolicy>();
+}
+
+DiagGateway::DiagGateway(GatewayConfig cfg)
+    : cfg_(std::move(cfg)),
+      slow_policy_(make_slow_client_policy(cfg_.slow_policy)) {
+    proto_parser_init(&parser_);
+    proto_tx_init(&tx_buf_);
+    int32_t timeout = cfg_.rsp_timeout_ms > 0 ? cfg_.rsp_timeout_ms : 500;
+    (void)proto_txn_init(&txn_, timeout);
+}
+
+DiagGateway::~DiagGateway() {
+    // Cleanly remove all monitored fds before closing them.
+    std::vector<int> client_fds;
+    client_fds.reserve(tcp_clients_.size());
+    for (const auto &kv : tcp_clients_) {
+        client_fds.push_back(kv.first);
+    }
+    for (int cfd : client_fds) {
+        reactor_.del_fd(cfd);
+    }
+    tcp_clients_.clear();
+
+    if (serial_fd_.valid()) {
+        reactor_.del_fd(serial_fd_.get());
+        serial_fd_.reset();
+    }
+    if (tcp_listen_fd_.valid()) {
+        reactor_.del_fd(tcp_listen_fd_.get());
+        tcp_listen_fd_.reset();
+    }
+    if (ipc_listen_fd_.valid()) {
+        reactor_.del_fd(ipc_listen_fd_.get());
+        ipc_listen_fd_.reset();
+    }
+    if (ipc_path_created_ && !cfg_.ipc_socket_path.empty()) {
+        (void)::unlink(cfg_.ipc_socket_path.c_str());
+        ipc_path_created_ = false;
+    }
+}
+
+bool DiagGateway::open_serial_device(std::string *err_out) {
+    int fd = ::open(cfg_.serial_device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (err_out) *err_out = "open serial '" + cfg_.serial_device + "' failed: " + std::strerror(errno);
+        return false;
+    }
+    struct termios tio {};
+    if (::tcgetattr(fd, &tio) == 0) {
+        ::cfmakeraw(&tio);
+        speed_t spd = baud_to_speed(cfg_.baud_rate);
+        ::cfsetispeed(&tio, spd);
+        ::cfsetospeed(&tio, spd);
+        tio.c_cflag |= (CLOCAL | CREAD);
+        tio.c_cc[VMIN] = 0;
+        tio.c_cc[VTIME] = 0;
+        (void)::tcsetattr(fd, TCSANOW, &tio);
+    }
+    serial_fd_.reset(fd);
+    return true;
+}
+
+bool DiagGateway::setup_tcp_listener(std::string *err_out) {
+    int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (lfd < 0) {
+        if (err_out) *err_out = std::string("tcp socket failed: ") + std::strerror(errno);
+        return false;
+    }
+    int opt = 1;
+    (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(cfg_.tcp_port);
+    if (::inet_pton(AF_INET, cfg_.tcp_bind.c_str(), &addr.sin_addr) != 1) {
+        ::close(lfd);
+        if (err_out) *err_out = "invalid tcp_bind address: " + cfg_.tcp_bind;
+        return false;
+    }
+    if (::bind(lfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
+        int e = errno;
+        ::close(lfd);
+        if (err_out) *err_out = std::string("tcp bind failed: ") + std::strerror(e);
+        return false;
+    }
+    if (::listen(lfd, 32) < 0) {
+        int e = errno;
+        ::close(lfd);
+        if (err_out) *err_out = std::string("tcp listen failed: ") + std::strerror(e);
+        return false;
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(lfd, reinterpret_cast<struct sockaddr *>(&addr), &len) == 0) {
+        bound_tcp_port_ = ntohs(addr.sin_port);
+    }
+    tcp_listen_fd_.reset(lfd);
+    return reactor_.add_fd(tcp_listen_fd_.get(), EPOLLIN, [this](uint32_t ev) {
+        if (ev & EPOLLIN) on_tcp_accept();
+    });
+}
+
+bool DiagGateway::setup_ipc_listener(std::string *err_out) {
+    if (cfg_.ipc_socket_path.size() >= sizeof(sockaddr_un::sun_path)) {
+        if (err_out) *err_out = "ipc_socket_path too long";
+        return false;
+    }
+    (void)::unlink(cfg_.ipc_socket_path.c_str());
+
+    int ufd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (ufd < 0) {
+        if (err_out) *err_out = std::string("unix socket failed: ") + std::strerror(errno);
+        return false;
+    }
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, cfg_.ipc_socket_path.c_str(), sizeof(addr.sun_path) - 1);
+
+    if (::bind(ufd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
+        int e = errno;
+        ::close(ufd);
+        if (err_out) *err_out = std::string("unix bind failed: ") + std::strerror(e);
+        return false;
+    }
+    ipc_path_created_ = true;
+    if (::listen(ufd, 16) < 0) {
+        int e = errno;
+        ::close(ufd);
+        if (err_out) *err_out = std::string("unix listen failed: ") + std::strerror(e);
+        return false;
+    }
+    ipc_listen_fd_.reset(ufd);
+    return reactor_.add_fd(ipc_listen_fd_.get(), EPOLLIN, [this](uint32_t ev) {
+        if (ev & EPOLLIN) on_ipc_accept();
+    });
+}
+
+bool DiagGateway::start(int injected_serial_fd, bool install_signals, std::string *err_out) {
+    // Ignore SIGPIPE process-wide so disconnected TCP/UDS peers yield EPIPE cleanly.
+    (void)::signal(SIGPIPE, SIG_IGN);
+
+    if (!reactor_.init(err_out)) {
+        return false;
+    }
+
+    if (injected_serial_fd >= 0) {
+        (void)set_nonblocking_cloexec(injected_serial_fd);
+        serial_fd_.reset(injected_serial_fd);
+    } else if (!cfg_.serial_device.empty()) {
+        if (!open_serial_device(err_out)) {
+            return false;
+        }
+    } else {
+        if (err_out) *err_out = "neither serial_device nor injected_serial_fd provided";
+        return false;
+    }
+
+    if (!reactor_.add_fd(serial_fd_.get(), EPOLLIN, [this](uint32_t ev) { on_serial_events(ev); })) {
+        if (err_out) *err_out = "failed to add serial fd to epoll";
+        return false;
+    }
+    serial_is_tty_ = (::isatty(serial_fd_.get()) == 1);
+
+    if (cfg_.enable_tcp) {
+        if (!setup_tcp_listener(err_out)) return false;
+    }
+    if (!cfg_.ipc_socket_path.empty()) {
+        if (!setup_ipc_listener(err_out)) return false;
+    }
+
+    int32_t tick = cfg_.tick_ms > 0 ? cfg_.tick_ms : 50;
+    if (!reactor_.set_periodic_timer(tick, [this](uint64_t) { on_timer_tick(); })) {
+        if (err_out) *err_out = "failed to setup timerfd";
+        return false;
+    }
+
+    if (install_signals) {
+        if (!reactor_.install_signal_handler([this](int signo) {
+                stop(signo == SIGTERM ? "sigterm" : "sigint");
+            })) {
+            if (err_out) *err_out = "failed to setup signalfd";
+            return false;
+        }
+    }
+
+    started_at_ms_ = monotonic_now_ms();
+    last_auto_query_ms_ = started_at_ms_;
+    stats_.exit_reason = "running";
+    return true;
+}
+
+void DiagGateway::run() {
+    reactor_.run(-1);
+    (void)proto_parser_finish(&parser_);
+}
+
+int DiagGateway::step(int timeout_ms) {
+    return reactor_.step(timeout_ms);
+}
+
+void DiagGateway::stop(const std::string &reason) {
+    stats_.exit_reason = reason;
+    reactor_.stop();
+}
+
+void DiagGateway::add_observer(IFrameObserver *obs) {
+    if (obs) observers_.push_back(obs);
+}
+
+void DiagGateway::update_serial_epoll_events() {
+    if (!serial_fd_.valid()) return;
+    bool need_out = proto_tx_has_pending(&tx_buf_) != 0;
+    if (need_out != serial_epollout_armed_) {
+        uint32_t ev = EPOLLIN | (need_out ? EPOLLOUT : 0U);
+        (void)reactor_.mod_fd(serial_fd_.get(), ev);
+        serial_epollout_armed_ = need_out;
+    }
+}
+
+bool DiagGateway::trigger_query(uint8_t *out_seq, std::string *err_out) {
+    if (!serial_fd_.valid()) {
+        if (err_out) *err_out = "serial_closed";
+        return false;
+    }
+    int64_t now_ms = monotonic_now_ms();
+    (void)proto_txn_check_timeout(&txn_, now_ms, nullptr);
+
+    if (proto_tx_has_pending(&tx_buf_) || !proto_txn_can_send(&txn_)) {
+        if (err_out) *err_out = "txn_busy";
+        return false;
+    }
+
+    proto_frame_t req {};
+    req.version = PROTO_VERSION;
+    req.type = PROTO_TYPE_QUERY;
+    req.seq = next_query_seq_++;
+    req.len = 0;
+
+    uint8_t wire[PROTO_MAX_FRAME_LEN];
+    size_t wire_len = 0;
+    if (proto_encode_frame(&req, wire, sizeof(wire), &wire_len) != PROTO_OK) {
+        if (err_out) *err_out = "encode_failed";
+        return false;
+    }
+    if (proto_tx_load(&tx_buf_, wire, wire_len) != 0) {
+        if (err_out) *err_out = "tx_busy";
+        return false;
+    }
+
+    pending_query_tx_ = true;
+    pending_query_seq_ = req.seq;
+    if (out_seq) *out_seq = req.seq;
+
+    // Try immediate non-blocking write; if short-write/EAGAIN, arm EPOLLOUT.
+    on_serial_writable();
+    return true;
+}
+
+void DiagGateway::on_serial_events(uint32_t events) {
+    // Always drain EPOLLIN BEFORE handling EPOLLHUP so trailing frames are never lost!
+    if (events & EPOLLIN) {
+        on_serial_readable();
+    }
+    if ((events & EPOLLOUT) && serial_fd_.valid()) {
+        on_serial_writable();
+    }
+    if (events & (EPOLLHUP | EPOLLERR)) {
+        ++stats_.serial_hangups;
+        if (serial_fd_.valid()) {
+            reactor_.del_fd(serial_fd_.get());
+            serial_fd_.reset();
+            serial_epollout_armed_ = false;
+        }
+        stop("serial_hangup");
+    }
+}
+
+void DiagGateway::on_serial_readable() {
+    uint8_t buf[512];
+    for (;;) {
+        ssize_t n = ::read(serial_fd_.get(), buf, sizeof(buf));
+        if (n > 0) {
+            stats_.rx_bytes += static_cast<uint64_t>(n);
+            int64_t now_ms = monotonic_now_ms();
+            (void)proto_txn_check_timeout(&txn_, now_ms, nullptr);
+            for (ssize_t i = 0; i < n; ++i) {
+                proto_frame_t frame {};
+                int rc = proto_parser_feed_byte(&parser_, buf[i], &frame);
+                if (rc == 1) {
+                    handle_decoded_frame(frame, now_ms);
+                }
+            }
+            continue;
+        }
+        if (n == 0) {
+            if (serial_is_tty_) {
+                // On Linux TTY/PTY with VMIN=0, VTIME=0, read()==0 means buffer drained (not EOF);
+                // true PTY hangup is delivered via EPOLLHUP or read()==-1 (EIO).
+                return;
+            }
+            ++stats_.serial_hangups;
+            reactor_.del_fd(serial_fd_.get());
+            serial_fd_.reset();
+            serial_epollout_armed_ = false;
+            stop("serial_eof");
+            return;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+        // Linux PTY peer closed returns EIO
+        if (errno == EIO) {
+            ++stats_.serial_hangups;
+            reactor_.del_fd(serial_fd_.get());
+            serial_fd_.reset();
+            serial_epollout_armed_ = false;
+            stop("serial_hangup");
+            return;
+        }
+        return;
+    }
+}
+
+void DiagGateway::on_serial_writable() {
+    if (!serial_fd_.valid() || !proto_tx_has_pending(&tx_buf_)) {
+        update_serial_epoll_events();
+        return;
+    }
+    size_t written_now = 0;
+    int st = proto_tx_flush(&tx_buf_, serial_fd_.get(), nullptr, &written_now);
+    stats_.tx_bytes += written_now;
+    if (st == PROTO_TX_COMPLETE && pending_query_tx_) {
+        // Start monotonic deadline strictly AFTER full frame has been handed to kernel!
+        (void)proto_txn_start_request(&txn_, pending_query_seq_, monotonic_now_ms());
+        pending_query_tx_ = false;
+    }
+    update_serial_epoll_events();
+}
+
+void DiagGateway::handle_decoded_frame(const proto_frame_t &frame, int64_t now_ms) {
+    uint8_t raw[PROTO_MAX_FRAME_LEN];
+    size_t raw_len = 0;
+    (void)proto_encode_frame(&frame, raw, sizeof(raw), &raw_len);
+
+    if (frame.type == PROTO_TYPE_TELEMETRY) {
+        ++stats_.telemetry_frames;
+    } else if (frame.type == PROTO_TYPE_QUERY) {
+        ++stats_.query_frames;
+    } else if (frame.type == PROTO_TYPE_RESPONSE) {
+        ++stats_.response_frames;
+        int64_t rtt_ms = -1;
+        int res = proto_txn_on_response(&txn_, frame.seq, now_ms, &rtt_ms);
+        if (res == PROTO_RSP_MATCHED && rtt_ms >= 0) {
+            stats_.rtt_samples_ms.push_back(rtt_ms);
+        }
+    } else {
+        ++stats_.unknown_frames;
+    }
+
+    for (IFrameObserver *obs : observers_) {
+        obs->on_frame(frame, raw, raw_len, now_ms);
+    }
+
+    if (!tcp_clients_.empty()) {
+        broadcast_frame_to_tcp(frame, raw, raw_len, now_ms);
+    }
+}
+
+void DiagGateway::broadcast_frame_to_tcp(const proto_frame_t &frame,
+                                         const uint8_t *raw,
+                                         size_t raw_len,
+                                         int64_t now_ms) {
+    std::vector<uint8_t> payload;
+    if (cfg_.tcp_format == TcpFormat::RawBinary) {
+        payload.assign(raw, raw + raw_len);
+    } else {
+        std::ostringstream oss;
+        oss << "{\"ts_ms\":" << now_ms
+            << ",\"type\":" << static_cast<unsigned>(frame.type)
+            << ",\"seq\":" << static_cast<unsigned>(frame.seq)
+            << ",\"len\":" << static_cast<unsigned>(frame.len);
+        power_telemetry_t t {};
+        if ((frame.type == PROTO_TYPE_TELEMETRY || frame.type == PROTO_TYPE_RESPONSE) &&
+            proto_decode_telemetry(frame.payload, frame.len, &t) == PROTO_OK) {
+            oss << ",\"voltage_mv\":" << t.voltage_mv
+                << ",\"current_ma\":" << t.current_ma
+                << ",\"temp_deci_c\":" << t.temp_deci_c;
+        }
+        oss << "}\n";
+        std::string s = oss.str();
+        payload.assign(s.begin(), s.end());
+    }
+
+    std::vector<int> to_disconnect;
+    for (auto &kv : tcp_clients_) {
+        int cfd = kv.first;
+        TcpClient &client = *kv.second;
+
+        // If front chunk is mid-transmission, only drop items AFTER front so wire stream stays valid!
+        std::deque<std::vector<uint8_t>> tail_backup;
+        bool had_partial_front = (!client.tx_queue.empty() && client.front_offset > 0);
+        std::vector<uint8_t> saved_front;
+        if (had_partial_front) {
+            saved_front = std::move(client.tx_queue.front());
+            client.tx_queue.pop_front();
+            client.queued_bytes -= saved_front.size();
+        }
+
+        uint64_t dropped = 0;
+        size_t effective_limit = cfg_.max_client_queue_bytes;
+        if (had_partial_front && effective_limit > saved_front.size()) {
+            effective_limit -= saved_front.size();
+        } else if (had_partial_front) {
+            effective_limit = 0;
+        }
+
+        BackpressureAction act = slow_policy_->apply(
+            client.tx_queue, client.queued_bytes, payload.size(), effective_limit, dropped);
+
+        if (had_partial_front) {
+            client.queued_bytes += saved_front.size();
+            client.tx_queue.push_front(std::move(saved_front));
+        }
+
+        stats_.tcp_slow_drops += dropped;
+        if (act == BackpressureAction::DisconnectClient) {
+            to_disconnect.push_back(cfd);
+            continue;
+        }
+
+        if (payload.size() <= cfg_.max_client_queue_bytes &&
+            client.queued_bytes + payload.size() <= cfg_.max_client_queue_bytes) {
+            client.queued_bytes += payload.size();
+            client.tx_queue.push_back(payload);
+            ++stats_.tcp_frames_broadcast;
+            flush_tcp_client(cfd);
+        }
+    }
+
+    for (int cfd : to_disconnect) {
+        close_tcp_client(cfd, true);
+    }
+}
+
+void DiagGateway::on_tcp_accept() {
+    for (;;) {
+        struct sockaddr_in peer {};
+        socklen_t len = sizeof(peer);
+        int cfd = ::accept4(tcp_listen_fd_.get(),
+                            reinterpret_cast<struct sockaddr *>(&peer),
+                            &len,
+                            SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            break;
+        }
+        int nodelay = 1;
+        (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        if (cfg_.client_sndbuf_bytes > 0) {
+            (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDBUF,
+                               &cfg_.client_sndbuf_bytes, sizeof(cfg_.client_sndbuf_bytes));
+        }
+
+        auto client = std::make_unique<TcpClient>();
+        client->fd.reset(cfd);
+        if (!reactor_.add_fd(cfd, EPOLLIN | EPOLLRDHUP,
+                             [this, cfd](uint32_t ev) { on_tcp_client_events(cfd, ev); })) {
+            continue;
+        }
+        tcp_clients_.emplace(cfd, std::move(client));
+        ++stats_.tcp_clients_total;
+        stats_.tcp_clients_active = tcp_clients_.size();
+    }
+}
+
+void DiagGateway::on_tcp_client_events(int client_fd, uint32_t events) {
+    if (events & EPOLLIN) {
+        // Drain client input or detect clean FIN close
+        char sink[256];
+        for (;;) {
+            ssize_t n = ::recv(client_fd, sink, sizeof(sink), MSG_DONTWAIT);
+            if (n > 0) continue;
+            if (n == 0) {
+                close_tcp_client(client_fd, false);
+                return;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            close_tcp_client(client_fd, false);
+            return;
+        }
+    }
+    if (events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
+        close_tcp_client(client_fd, false);
+        return;
+    }
+    if (events & EPOLLOUT) {
+        flush_tcp_client(client_fd);
+    }
+}
+
+void DiagGateway::flush_tcp_client(int client_fd) {
+    auto it = tcp_clients_.find(client_fd);
+    if (it == tcp_clients_.end()) return;
+    TcpClient &client = *it->second;
+
+    while (!client.tx_queue.empty()) {
+        const auto &front = client.tx_queue.front();
+        const uint8_t *ptr = front.data() + client.front_offset;
+        size_t rem = front.size() - client.front_offset;
+        ssize_t n = ::send(client_fd, ptr, rem, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            stats_.tcp_bytes_sent += static_cast<uint64_t>(n);
+            client.front_offset += static_cast<size_t>(n);
+            if (client.front_offset >= front.size()) {
+                client.queued_bytes -= front.size();
+                client.tx_queue.pop_front();
+                client.front_offset = 0;
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (!client.epollout_armed) {
+                (void)reactor_.mod_fd(client_fd, EPOLLIN | EPOLLRDHUP | EPOLLOUT);
+                client.epollout_armed = true;
+            }
+            return;
+        }
+        close_tcp_client(client_fd, false);
+        return;
+    }
+
+    // Queue drained: immediately disarm EPOLLOUT to prevent level-triggered busy-wait!
+    if (client.epollout_armed) {
+        (void)reactor_.mod_fd(client_fd, EPOLLIN | EPOLLRDHUP);
+        client.epollout_armed = false;
+    }
+}
+
+void DiagGateway::close_tcp_client(int client_fd, bool due_to_slow) {
+    auto it = tcp_clients_.find(client_fd);
+    if (it == tcp_clients_.end()) return;
+    reactor_.del_fd(client_fd);
+    tcp_clients_.erase(it);
+    stats_.tcp_clients_active = tcp_clients_.size();
+    if (due_to_slow) {
+        ++stats_.tcp_slow_disconnects;
+    }
+}
+
+void DiagGateway::on_ipc_accept() {
+    for (;;) {
+        int cfd = ::accept4(ipc_listen_fd_.get(), nullptr, nullptr, SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            break;
+        }
+        UniqueFd client(cfd);
+        struct timeval tv {};
+        tv.tv_sec = 0;
+        tv.tv_usec = 200000; // 200 ms bounded IPC read/write timeout
+        (void)::setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)::setsockopt(client.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        char req_buf[256];
+        ssize_t n = ::recv(client.get(), req_buf, sizeof(req_buf) - 1, 0);
+        if (n > 0) {
+            req_buf[n] = '\0';
+            std::string cmd(req_buf);
+            while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r' || cmd.back() == ' ')) {
+                cmd.pop_back();
+            }
+            std::string reply = process_ipc_command(cmd) + "\n";
+            size_t off = 0;
+            while (off < reply.size()) {
+                ssize_t w = ::send(client.get(), reply.data() + off, reply.size() - off, MSG_NOSIGNAL);
+                if (w > 0) {
+                    off += static_cast<size_t>(w);
+                } else if (w < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+std::string DiagGateway::process_ipc_command(const std::string &cmd_line) {
+    ++stats_.ipc_commands_served;
+    if (cmd_line == "STATUS" || cmd_line == "STATS_JSON") {
+        return build_stats_json();
+    }
+    if (cmd_line == "QUERY") {
+        uint8_t seq = 0;
+        std::string err;
+        if (trigger_query(&seq, &err)) {
+            return "{\"ok\":true,\"cmd\":\"QUERY\",\"seq\":" + std::to_string(seq) + "}";
+        }
+        return "{\"ok\":false,\"cmd\":\"QUERY\",\"error\":\"" + json_escape(err) + "\"}";
+    }
+    if (cmd_line == "RESET_STATS") {
+        proto_parser_init(&parser_);
+        stats_.telemetry_frames = 0;
+        stats_.query_frames = 0;
+        stats_.response_frames = 0;
+        stats_.unknown_frames = 0;
+        stats_.tcp_frames_broadcast = 0;
+        stats_.tcp_slow_drops = 0;
+        stats_.rtt_samples_ms.clear();
+        return "{\"ok\":true,\"cmd\":\"RESET_STATS\"}";
+    }
+    if (cmd_line == "SHUTDOWN") {
+        stop("ipc_shutdown");
+        return "{\"ok\":true,\"cmd\":\"SHUTDOWN\"}";
+    }
+    return "{\"ok\":false,\"error\":\"unknown_command\",\"supported\":[\"STATUS\",\"QUERY\",\"RESET_STATS\",\"SHUTDOWN\"]}";
+}
+
+void DiagGateway::on_timer_tick() {
+    int64_t now_ms = monotonic_now_ms();
+    (void)proto_txn_check_timeout(&txn_, now_ms, nullptr);
+    if (cfg_.auto_query_ms > 0 && (now_ms - last_auto_query_ms_) >= cfg_.auto_query_ms) {
+        if (trigger_query(nullptr, nullptr)) {
+            last_auto_query_ms_ = now_ms;
+        }
+    }
+}
+
+std::string DiagGateway::build_stats_json() const {
+    int64_t now_ms = monotonic_now_ms();
+    int64_t uptime_ms = started_at_ms_ > 0 ? (now_ms - started_at_ms_) : 0;
+    double rtt_avg = -1.0;
+    if (!stats_.rtt_samples_ms.empty()) {
+        double sum = 0.0;
+        for (int64_t v : stats_.rtt_samples_ms) sum += static_cast<double>(v);
+        rtt_avg = sum / static_cast<double>(stats_.rtt_samples_ms.size());
+    }
+    double rtt_p50 = compute_percentile(stats_.rtt_samples_ms, 50.0);
+    double rtt_p95 = compute_percentile(stats_.rtt_samples_ms, 95.0);
+    double rtt_p99 = compute_percentile(stats_.rtt_samples_ms, 99.0);
+
+    std::ostringstream oss;
+    oss << "{"
+        << "\"ok\":true,"
+        << "\"exit_reason\":\"" << json_escape(stats_.exit_reason) << "\","
+        << "\"uptime_ms\":" << uptime_ms << ","
+        << "\"rss_kb\":" << read_process_rss_kb() << ","
+        << "\"slow_policy\":\"" << slow_policy_->name() << "\","
+        << "\"bound_tcp_port\":" << bound_tcp_port_ << ","
+        << "\"epoll_wait_calls\":" << reactor_.epoll_wait_calls() << ","
+        << "\"epoll_events_dispatched\":" << reactor_.epoll_events_dispatched() << ","
+        << "\"rx_bytes\":" << stats_.rx_bytes << ","
+        << "\"tx_bytes\":" << stats_.tx_bytes << ","
+        << "\"frames\":{"
+        << "\"valid\":" << parser_.stats.valid_frames << ","
+        << "\"telemetry\":" << stats_.telemetry_frames << ","
+        << "\"query\":" << stats_.query_frames << ","
+        << "\"response\":" << stats_.response_frames << ","
+        << "\"garbage_bytes\":" << parser_.stats.garbage_bytes << ","
+        << "\"crc_errors\":" << parser_.stats.crc_errors << ","
+        << "\"bad_ver_errors\":" << parser_.stats.bad_ver_errors << ","
+        << "\"bad_len_errors\":" << parser_.stats.bad_len_errors << ","
+        << "\"truncated_frames\":" << parser_.stats.truncated_frames
+        << "},"
+        << "\"txn\":{"
+        << "\"requests_sent\":" << txn_.stats.requests_sent << ","
+        << "\"responses_matched\":" << txn_.stats.responses_matched << ","
+        << "\"timeouts\":" << txn_.stats.timeouts << ","
+        << "\"late_responses\":" << txn_.stats.late_responses << ","
+        << "\"duplicate_responses\":" << txn_.stats.duplicate_responses << ","
+        << "\"unexpected_responses\":" << txn_.stats.unexpected_responses << ","
+        << "\"rtt_avg_ms\":" << rtt_avg << ","
+        << "\"rtt_p50_ms\":" << rtt_p50 << ","
+        << "\"rtt_p95_ms\":" << rtt_p95 << ","
+        << "\"rtt_p99_ms\":" << rtt_p99 << ","
+        << "\"rtt_max_ms\":" << txn_.stats.max_rtt_ms
+        << "},"
+        << "\"tcp\":{"
+        << "\"clients_total\":" << stats_.tcp_clients_total << ","
+        << "\"clients_active\":" << stats_.tcp_clients_active << ","
+        << "\"frames_broadcast\":" << stats_.tcp_frames_broadcast << ","
+        << "\"bytes_sent\":" << stats_.tcp_bytes_sent << ","
+        << "\"slow_drops\":" << stats_.tcp_slow_drops << ","
+        << "\"slow_disconnects\":" << stats_.tcp_slow_disconnects
+        << "},"
+        << "\"ipc\":{"
+        << "\"commands_served\":" << stats_.ipc_commands_served
+        << "}"
+        << "}";
+    return oss.str();
+}
+
+bool DiagGateway::write_report_json(const std::string &path) const {
+    std::ofstream ofs(path);
+    if (!ofs) return false;
+    ofs << build_stats_json() << "\n";
+    return static_cast<bool>(ofs);
+}
+
+} // namespace serial_diag

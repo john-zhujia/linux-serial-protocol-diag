@@ -1,0 +1,31 @@
+[Unit]
+Description=Linux Serial Protocol Diagnostics & epoll TCP/IPC Gateway (serial-diagd)
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/serial-diagd \
+  --port /dev/ttyACM0 \
+  --baud 115200 \
+  --tcp-bind 127.0.0.1 \
+  --tcp-port 9100 \
+  --ipc-sock /run/serial-diagd/ctl.sock \
+  --max-client-queue 16384 \
+  --slow-policy drop-oldest \
+  --rsp-timeout 500 \
+  --report /var/log/serial-diagd-last.json
+RuntimeDirectory=serial-diagd
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=5
+MemoryMax=64M
+LimitNOFILE=1024
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

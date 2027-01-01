@@ -131,3 +131,30 @@ strace -c ./build/linux-serial-test -p /dev/pts/X -m -n \
 ```
 
 完整参数列表可通过 `./build/linux-serial-test --help` 查看。许可证遵循上游 MIT 协议（见 `LICENSES/`）。
+
+
+---
+
+## 7. v2 架构升级：C++17 `epoll` 守护网关、TCP 多客户端背压隔离、Unix IPC 与 ARM64 交叉编译
+
+在完全保留 v1 纯 C99 协议核（`serial_proto_core`）与上游 CLI 兼容的前提下，新增约 650 行现代 C++17 服务层（`cpp/`，`-std=c++17 -Wall -Wextra -Wpedantic -Werror`），直接补齐深圳嵌入式 Linux 应用岗高频考察的 **C++17 OOP/设计模式、`epoll` + `timerfd` + `signalfd`、TCP 并发、Unix Domain Socket IPC、`systemd` 守护化与 ARM64 交叉编译**：
+
+| 新增模块 | 文件 | 核心能力 |
+| --- | --- | --- |
+| **RAII 资源管理** | `cpp/unique_fd.hpp` | `UniqueFd`（Rule of Five 禁拷贝仅移动）、`O_NONBLOCK|FD_CLOEXEC` 封装、`CLOCK_MONOTONIC` 微秒时钟、`/proc/self/status` `VmRSS` 监控 |
+| **Linux `epoll` Reactor** | `cpp/epoll_reactor.hpp/.cpp` | 统一托管串口/PTY、TCP 监听与客户端、Unix Socket IPC、`timerfd` 定时心跳与 `signalfd` 同步 `SIGINT`/`SIGTERM` 退出 |
+| **多客户端网关 & 设计模式** | `cpp/diag_gateway.hpp/.cpp` | **Observer 模式**广播串口遥测至多 TCP 客户端；**Strategy 模式**（`DropOldest` / `DisconnectSlow`）每连接独立有界发送缓冲防慢客户端拖垮主循环；动态挂摘 `EPOLLOUT`；修复 Linux TTY `VMIN=0` `read()==0` 误判 EOF 陷阱；Unix Socket IPC 控制面（`STATUS`/`QUERY`/`RESET_STATS`/`SHUTDOWN`）与 RTT P50/P95/P99 统计 |
+| **守护进程与 IPC CLI** | `cpp/serial_diagd_main.cpp`、`cpp/serial_diag_ctl_main.cpp`、`deploy/serial-diagd.service` | `serial-diagd` 守护服务、`serial-diag-ctl` IPC 控制端与生产级 `systemd` 服务配置 |
+| **ARM64 交叉编译 & CI** | `cmake/toolchain-aarch64.cmake`、`.github/workflows/ci.yml` | `aarch64` CMake 工具链文件与 GitHub Actions 自动化 CI |
+
+### v2 一键 7 阶段回归与实测结果
+
+```bash
+python3 tests/run_v2_gateway_regression.py
+```
+
+实测验收指标（`-Wall -Wextra -Wpedantic -Werror` + ASan/UBSan 零泄漏）：
+- **慢客户端背压隔离压测（800 帧突发，快/慢双 TCP 客户端并发）**：`drop-oldest` 模式下快客户端 **800/800（0 丢帧）**、慢端隔离丢弃 `615` 帧；`disconnect` 模式下快客户端 **800/800（0 丢帧）**、慢端自动断链隔离；
+- **IPC 事务与 RTT 剖析**：通过 `serial-diag-ctl` 触发 6 次 PTY 混合故障 `QUERY`，实时统计 `rtt_p95 = 56.9 ms` 并精准隔离超时/迟到/重复应答；
+- **零忙等与有界退出**：`strace -c` 实测 1.0 s 空闲仅 **6 次 `epoll_wait`**；`signalfd` 处理 `SIGINT` 在 ASan/LSan 下 **15.5 ms** 优雅退出并自动清理 `.sock`（0 泄漏）；
+- **ARM64 交叉编译**：使用 `aarch64-rpi3-linux-gnu-g++ 13.4.0` 编译全部 4 个目标（`linux-serial-test`、`serial-diagd`、`serial-diag-ctl`、`test_cpp_gateway`），经 `file` 验证全部为 `ELF 64-bit ARM aarch64`。

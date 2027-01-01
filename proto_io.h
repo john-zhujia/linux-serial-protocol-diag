@@ -6,6 +6,10 @@
 #include <sys/types.h>
 #include "protocol.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* 可注入写回调：传 NULL 时默认调用系统 write()；单测时可注入假函数精确模拟短写/EAGAIN/EINTR */
 typedef ssize_t (*proto_write_fn)(int fd, const void *buf, size_t len);
 
@@ -43,5 +47,9 @@ int proto_tx_load(proto_tx_buf_t *tx, const uint8_t *data, size_t len);
 
 /* 尝试从 tx->buf + tx->offset 写入剩余字节；written_now 可为 NULL，非空时返回本次实际写入字节数 */
 int proto_tx_flush(proto_tx_buf_t *tx, int fd, proto_write_fn write_fn, size_t *written_now);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PROTO_IO_H */

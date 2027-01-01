@@ -1,0 +1,31 @@
+name: CI (C99 + C++17 + ASan/UBSan + ARM64 Cross-Compile)
+
+on:
+  push:
+    branches: ["master", "main", "feat/**"]
+  pull_request:
+
+jobs:
+  linux-x86-and-arm64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build, PTY, and ARM64 cross-compile tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc g++ python3 socat strace \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user
+
+      - name: Run v1 8-stage pure-C protocol regression (with ASan/UBSan)
+        run: python3 tests/run_regression.py
+
+      - name: Run v2 C++17 epoll/TCP/IPC gateway regression (with ASan/UBSan)
+        run: python3 tests/run_v2_gateway_regression.py
+
+      - name: ARM64 cross-compile and QEMU unit-test verification
+        run: |
+          cmake -S . -B build-arm64 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake
+          cmake --build build-arm64 -j
+          file build-arm64/linux-serial-test build-arm64/serial-diagd build-arm64/serial-diag-ctl
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/test_cpp_gateway
