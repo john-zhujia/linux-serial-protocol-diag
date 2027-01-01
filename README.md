@@ -147,14 +147,15 @@ strace -c ./build/linux-serial-test -p /dev/pts/X -m -n \
 | **守护进程与 IPC CLI** | `cpp/serial_diagd_main.cpp`、`cpp/serial_diag_ctl_main.cpp`、`deploy/serial-diagd.service` | `serial-diagd` 守护服务、`serial-diag-ctl` IPC 控制端与生产级 `systemd` 服务配置 |
 | **ARM64 交叉编译 & CI** | `cmake/toolchain-aarch64.cmake`、`.github/workflows/ci.yml` | `aarch64` CMake 工具链文件与 GitHub Actions 自动化 CI |
 
-### v2 一键 7 阶段回归与实测结果
+### v2 一键 8 阶段回归与实测结果
 
 ```bash
 python3 tests/run_v2_gateway_regression.py
 ```
 
 实测验收指标（`-Wall -Wextra -Wpedantic -Werror` + ASan/UBSan 零泄漏）：
-- **慢客户端背压隔离压测（800 帧突发，快/慢双 TCP 客户端并发）**：`drop-oldest` 模式下快客户端 **800/800（0 丢帧）**、慢端隔离丢弃 `615` 帧；`disconnect` 模式下快客户端 **800/800（0 丢帧）**、慢端自动断链隔离；
-- **IPC 事务与 RTT 剖析**：通过 `serial-diag-ctl` 触发 6 次 PTY 混合故障 `QUERY`，实时统计 `rtt_p95 = 56.9 ms` 并精准隔离超时/迟到/重复应答；
-- **零忙等与有界退出**：`strace -c` 实测 1.0 s 空闲仅 **6 次 `epoll_wait`**；`signalfd` 处理 `SIGINT` 在 ASan/LSan 下 **15.5 ms** 优雅退出并自动清理 `.sock`（0 泄漏）；
-- **ARM64 交叉编译**：使用 `aarch64-rpi3-linux-gnu-g++ 13.4.0` 编译全部 4 个目标（`linux-serial-test`、`serial-diagd`、`serial-diag-ctl`、`test_cpp_gateway`），经 `file` 验证全部为 `ELF 64-bit ARM aarch64`。
+- **慢客户端背压隔离压测（800 帧突发，快/慢双 TCP 客户端并发）**：`drop-oldest` 模式下快客户端 **800/800（0 丢帧）**、慢端隔离丢弃 `614` 帧；`disconnect` 模式下快客户端 **800/800（0 丢帧）**、慢端自动断链隔离；
+- **100% 异步非阻塞 IPC + 16 路并发 + 100 KB 畸形流 Fuzz**：IPC 会话以 `SOCK_NONBLOCK` 托管于 `EpollReactor`（支持半包拼装、动态 `EPOLLOUT`、4 KB 长度防 OOM 与 `timerfd` 空闲剔除）；在恶意卡死 IPC 客户端挂起期间，16 路 TCP 并发广播 `320/320` 帧零卡顿、另一路半包 IPC 仅 `<1 ms` 响应且卡死连接自动剔除；`104,500 B` 随机畸形流 Fuzz 下 ASan/UBSan 零崩溃零泄漏；
+- **IPC 事务与 RTT 剖析**：通过 `serial-diag-ctl` 触发 6 次 PTY 混合故障 `QUERY`，实时统计 `rtt_p95 = 57.0 ms` 并精准隔离超时/迟到/重复应答；
+- **零忙等与有界退出**：`strace -c` 实测 1.0 s 空闲仅 **7 次 `epoll_wait`**；`signalfd` 处理 `SIGINT` 在 ASan/LSan 下 **15.5 ms** 优雅退出并自动清理 `.sock`（0 泄漏）；
+- **ARM64 交叉编译与 QEMU 真指令执行**：`aarch64-rpi3-linux-gnu-g++ 13.4.0` 编译全部目标，并通过 `qemu-aarch64-static` 在 ARM64 指令集下**真实跑通全部 7 组 C99/C++17 单元测试 + ARM64 `--replay` 回归**。

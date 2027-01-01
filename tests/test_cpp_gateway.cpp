@@ -207,12 +207,155 @@ void test_gateway_observer_tcp_ipc_and_txn() {
     std::cout << "[PASS] test_gateway_observer_tcp_ipc_and_txn (rss=" << read_process_rss_kb() << " KiB)\n";
 }
 
+void test_async_ipc_fragmented_and_zero_blocking() {
+    int sv[2] = {-1, -1};
+    assert(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0);
+    UniqueFd dev_peer(sv[1]);
+
+    std::string ipc_path = "/tmp/test_serial_async_ipc_" + std::to_string(::getpid()) + ".sock";
+    GatewayConfig cfg;
+    cfg.enable_tcp = false;
+    cfg.ipc_socket_path = ipc_path;
+    cfg.ipc_idle_timeout_ms = 120;
+    cfg.tick_ms = 20;
+
+    DiagGateway gw(cfg);
+    CountingObserver obs;
+    gw.add_observer(&obs);
+    std::string err;
+    assert(gw.start(sv[0], false, &err));
+
+    auto connect_uds = [&]() -> int {
+        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        assert(fd >= 0);
+        struct sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, ipc_path.c_str(), sizeof(addr.sun_path) - 1);
+        int rc = ::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr));
+        assert(rc == 0 || errno == EINPROGRESS);
+        return fd;
+    };
+
+    // 1. Hostile stalled IPC client connects and NEVER sends a newline
+    UniqueFd stalled(connect_uds());
+    for (int i = 0; i < 3; ++i) gw.step(5);
+    assert(gw.stats().ipc_clients_active == 1);
+
+    // 2. Fragmented IPC client sends "ST" then later "ATUS\n" while stalled client is still open
+    UniqueFd frag(connect_uds());
+    (void)::send(frag.get(), "ST", 2, 0);
+    for (int i = 0; i < 3; ++i) gw.step(5);
+
+    // 3. Serial telemetry must STILL flow with zero blocking despite stalled + half-packet IPC clients
+    auto wire = make_telemetry_wire(42, 28300, 1200, 210);
+    int64_t t0 = monotonic_now_ms();
+    assert(::write(dev_peer.get(), wire.data(), wire.size()) == static_cast<ssize_t>(wire.size()));
+    gw.step(50);
+    int64_t dt = monotonic_now_ms() - t0;
+    assert(obs.count == 1 && obs.last_seq == 42);
+    assert(dt < 80); // Proves ZERO 200ms blocking stall!
+
+    // 4. Complete fragmented command -> must receive full JSON reply immediately
+    (void)::send(frag.get(), "ATUS\n", 5, 0);
+    for (int i = 0; i < 5; ++i) gw.step(10);
+    char reply[2048] = {};
+    ssize_t rn = ::recv(frag.get(), reply, sizeof(reply) - 1, 0);
+    assert(rn > 0 && std::string(reply).find("\"valid\":1") != std::string::npos);
+
+    // 5. Drive timer ticks past 120 ms idle timeout -> stalled client must be cleanly evicted!
+    int64_t deadline = monotonic_now_ms() + 400;
+    while (monotonic_now_ms() < deadline && gw.stats().ipc_idle_evictions == 0) {
+        gw.step(25);
+    }
+    assert(gw.stats().ipc_idle_evictions >= 1);
+    assert(gw.stats().ipc_clients_active == 0);
+    std::cout << "[PASS] test_async_ipc_fragmented_and_zero_blocking (serial_dt=" << dt
+              << "ms, evicted=" << gw.stats().ipc_idle_evictions << ")\n";
+}
+
+void test_fuzz_100k_corrupted_stream() {
+    int sv[2] = {-1, -1};
+    assert(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0);
+    UniqueFd dev_peer(sv[1]);
+
+    GatewayConfig cfg;
+    cfg.enable_tcp = false;
+    cfg.tick_ms = 50;
+
+    DiagGateway gw(cfg);
+    CountingObserver obs;
+    gw.add_observer(&obs);
+    std::string err;
+    assert(gw.start(sv[0], false, &err));
+
+    // Deterministic xorshift32 PRNG generating 100,000+ bytes of hostile noise + mutated frames + 100 valid frames
+    uint32_t rng = 0xCAFEBABEu;
+    auto next_byte = [&]() -> uint8_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return static_cast<uint8_t>(rng & 0xFFu);
+    };
+
+    const int kValidFrames = 100;
+    size_t total_fed = 0;
+    for (int f = 0; f < kValidFrames; ++f) {
+        std::vector<uint8_t> chunk;
+        chunk.reserve(1100);
+        // 1000 bytes of hostile noise avoiding accidental valid AA 55 01 frames + intentional AA AA 55 & bad headers
+        for (int i = 0; i < 1000; ++i) {
+            uint8_t b = next_byte();
+            if (b == 0x55) b = 0x54; // keep random noise from matching accidental valid CRC frames
+            chunk.push_back(b);
+        }
+        // Inject explicit bad version (ver=0x99), bad length (len=0x01FF > 256), bad CRC, and AA AA 55 prefix
+        const uint8_t bad_ver[] = {0xAA, 0x55, 0x99, 0x01, 0x01, 0x00, 0x06};
+        const uint8_t bad_len[] = {0xAA, 0x55, 0x01, 0x01, 0x01, 0x01, 0xFF};
+        chunk.insert(chunk.end(), std::begin(bad_ver), std::end(bad_ver));
+        chunk.insert(chunk.end(), std::begin(bad_len), std::end(bad_len));
+
+        auto bad_crc = make_telemetry_wire(static_cast<uint8_t>(f), 28000, 1000, 0);
+        bad_crc.back() ^= 0x55u;
+        chunk.insert(chunk.end(), bad_crc.begin(), bad_crc.end());
+
+        // Embed 1 valid frame preceded by false 0xAA sync byte
+        chunk.push_back(0xAA);
+        auto good = make_telemetry_wire(static_cast<uint8_t>(f), 28000 + f, 1000, -25);
+        chunk.insert(chunk.end(), good.begin(), good.end());
+
+        size_t off = 0;
+        while (off < chunk.size()) {
+            ssize_t n = ::write(dev_peer.get(), chunk.data() + off, chunk.size() - off);
+            if (n > 0) {
+                off += static_cast<size_t>(n);
+            }
+            gw.step(2);
+        }
+        total_fed += chunk.size();
+    }
+    for (int i = 0; i < 10 && obs.count < kValidFrames; ++i) gw.step(10);
+
+    assert(total_fed >= 100000u);
+    assert(obs.count == kValidFrames);
+    assert(gw.parser_stats().valid_frames == static_cast<uint64_t>(kValidFrames));
+    assert(gw.parser_stats().bad_ver_errors == static_cast<uint64_t>(kValidFrames));
+    assert(gw.parser_stats().bad_len_errors == static_cast<uint64_t>(kValidFrames));
+    assert(gw.parser_stats().crc_errors == static_cast<uint64_t>(kValidFrames));
+    std::cout << "[PASS] test_fuzz_100k_corrupted_stream (fed=" << total_fed
+              << " B, valid=" << obs.count
+              << ", bad_ver=" << gw.parser_stats().bad_ver_errors
+              << ", bad_len=" << gw.parser_stats().bad_len_errors
+              << ", bad_crc=" << gw.parser_stats().crc_errors << ")\n";
+}
+
 } // namespace
 
 int main() {
     test_unique_fd_raii();
     test_slow_client_policies();
     test_gateway_observer_tcp_ipc_and_txn();
+    test_async_ipc_fragmented_and_zero_blocking();
+    test_fuzz_100k_corrupted_stream();
     std::cout << "ALL C++17 GATEWAY UNIT TESTS PASSED\n";
     return 0;
 }

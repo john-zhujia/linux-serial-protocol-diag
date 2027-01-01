@@ -58,13 +58,14 @@ struct GatewayConfig {
     TcpFormat tcp_format = TcpFormat::JsonLines;
 
     std::string ipc_socket_path; // e.g. "/tmp/serial-diagd.sock" (empty disables IPC)
+    int32_t ipc_idle_timeout_ms = 2000; // Evict stalled non-blocking IPC clients after idle timeout
     size_t max_client_queue_bytes = 8192;
     SlowPolicyKind slow_policy = SlowPolicyKind::DropOldest;
 
     int32_t rsp_timeout_ms = 500;
     int32_t tick_ms = 50;
     int32_t auto_query_ms = 0;   // > 0 periodically issues QUERY requests when IDLE
-    int32_t client_sndbuf_bytes = 0; // > 0 applies SO_SNDBUF (useful for deterministic backpressure tests)
+    int32_t client_sndbuf_bytes = 0; // > 0 applies SO_SNDBUF (for deterministic backpressure tests)
 };
 
 struct GatewayStats {
@@ -83,6 +84,8 @@ struct GatewayStats {
     uint64_t tcp_slow_disconnects = 0;
 
     uint64_t ipc_commands_served = 0;
+    uint64_t ipc_clients_active = 0;
+    uint64_t ipc_idle_evictions = 0;
     uint64_t serial_hangups = 0;
 
     std::vector<int64_t> rtt_samples_ms;
@@ -103,9 +106,8 @@ public:
 
 /**
  * Linux epoll-based serial communication daemon & remote diagnostics gateway.
- * Reuses pure-C protocol.c / crc16.c / proto_io.c / proto_txn.c cores while
- * providing modern C++17 RAII resource management, multi-client TCP fan-out
- * with per-client slow-consumer isolation, and Unix Domain Socket IPC control.
+ * 100% non-blocking single-threaded Reactor across serial/PTY, multi-client TCP,
+ * async Unix Domain Socket IPC sessions, timerfd, and signalfd.
  */
 class DiagGateway {
 public:
@@ -115,10 +117,6 @@ public:
     DiagGateway(const DiagGateway &) = delete;
     DiagGateway &operator=(const DiagGateway &) = delete;
 
-    /**
-     * Initializes epoll reactor, optional serial device (or injected_serial_fd >= 0),
-     * TCP listener, Unix Domain Socket IPC listener, timerfd, and optional signalfd.
-     */
     bool start(int injected_serial_fd = -1,
                bool install_signals = true,
                std::string *err_out = nullptr);
@@ -129,10 +127,6 @@ public:
 
     void add_observer(IFrameObserver *obs);
 
-    /**
-     * Attempts to enqueue and send a PROTO_TYPE_QUERY request on the serial link.
-     * Returns true if queued (and sets out_seq), false if link/TX/transaction is busy.
-     */
     bool trigger_query(uint8_t *out_seq = nullptr, std::string *err_out = nullptr);
 
     uint16_t bound_tcp_port() const noexcept { return bound_tcp_port_; }
@@ -153,6 +147,22 @@ private:
         size_t queued_bytes = 0;
         size_t front_offset = 0;
         bool epollout_armed = false;
+    };
+
+    /**
+     * 100% non-blocking async Unix Domain Socket IPC session managed by EpollReactor.
+     * Supports fragmented command arrival, bounded RX guard, dynamic EPOLLOUT, and idle eviction
+     * so a stalled IPC client NEVER blocks the single-threaded event loop!
+     */
+    struct IpcClient {
+        UniqueFd fd;
+        std::string rx_buf;
+        std::string tx_buf;
+        size_t tx_offset = 0;
+        bool epollout_armed = false;
+        bool close_after_flush = false;
+        bool shutdown_after_flush = false;
+        int64_t last_active_ms = 0;
     };
 
     bool open_serial_device(std::string *err_out);
@@ -176,7 +186,10 @@ private:
     void close_tcp_client(int client_fd, bool due_to_slow);
 
     void on_ipc_accept();
-    std::string process_ipc_command(const std::string &cmd_line);
+    void on_ipc_client_events(int client_fd, uint32_t events);
+    void flush_ipc_client(int client_fd);
+    void close_ipc_client(int client_fd, bool due_to_idle);
+    std::string process_ipc_command(const std::string &cmd_line, bool *want_shutdown);
 
     void on_timer_tick();
 
@@ -204,6 +217,7 @@ private:
 
     GatewayStats stats_ {};
     std::unordered_map<int, std::unique_ptr<TcpClient>> tcp_clients_;
+    std::unordered_map<int, std::unique_ptr<IpcClient>> ipc_clients_;
     std::vector<IFrameObserver *> observers_;
 };
 

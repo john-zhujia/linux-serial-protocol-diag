@@ -422,25 +422,145 @@ def stage6_strace_zero_busywait_and_signalfd() -> None:
             socat2.wait(timeout=3)
 
 
-def stage7_arm64_cross_compile() -> None:
-    print("[Stage 7] ARM64 cross-compilation & ELF verification...")
+def stage7_stalled_ipc_and_16client_fanout() -> None:
+    print("[Stage 7] Stalled/half-packet IPC zero-blocking + 16-client concurrent TCP fan-out...")
+    socat, pts_gw, pts_dev = start_socat_pty()
+    with tempfile.TemporaryDirectory() as td:
+        sock_path = os.path.join(td, "diagd_async.sock")
+        gw = subprocess.Popen(
+            [
+                "./build-asan/serial-diagd",
+                "--port", pts_gw,
+                "--tcp-port", "0",
+                "--ipc-sock", sock_path,
+                "--ipc-idle-ms", "300",
+                "--tick-ms", "20",
+            ],
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            port = wait_gateway_ready(gw)
+            # Connect 16 concurrent healthy TCP subscribers
+            clients = [socket.create_connection(("127.0.0.1", port), timeout=3) for _ in range(16)]
+            for c in clients:
+                c.settimeout(2.0)
+
+            # Connect 1 hostile stalled IPC client that never finishes a command
+            stalled_ipc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stalled_ipc.connect(sock_path)
+            stalled_ipc.sendall(b"ST")
+
+            # Connect 1 fragmented IPC client that sends "ST", waits 20ms, then "ATUS\n"
+            frag_ipc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            frag_ipc.settimeout(2.0)
+            frag_ipc.connect(sock_path)
+            frag_ipc.sendall(b"ST")
+
+            dev_fd = os.open(pts_dev, os.O_RDWR | os.O_NOCTTY)
+            try:
+                t0 = time.monotonic()
+                for seq in range(20):
+                    os.write(dev_fd, build_telemetry_frame(seq, 28400 + seq, 1000, 220))
+                # Complete fragmented IPC while stalled_ipc is STILL hanging
+                time.sleep(0.02)
+                frag_ipc.sendall(b"ATUS\n")
+                frag_reply = frag_ipc.recv(4096).decode("utf-8")
+                ipc_ms = (time.monotonic() - t0) * 1000.0
+                assert '"ok":true' in frag_reply, f"Fragmented IPC reply invalid: {frag_reply}"
+                assert ipc_ms < 150.0, f"Stalled IPC blocked gateway ({ipc_ms:.1f}ms)!"
+
+                # Verify all 16 TCP clients received all 20 frames (= 320 fanned-out deliveries)
+                for idx, c in enumerate(clients):
+                    buf = b""
+                    t_r = time.monotonic()
+                    while buf.count(b"\n") < 20 and time.monotonic() - t_r < 2.0:
+                        buf += c.recv(4096)
+                    assert buf.count(b"\n") == 20, f"Client #{idx} got {buf.count(b'\\n')}/20 frames"
+
+                # Wait >350ms so stalled_ipc is automatically evicted by timerfd idle sweep
+                time.sleep(0.40)
+                st = json.loads(run_cmd(["./build-asan/serial-diag-ctl", "--sock", sock_path, "STATUS"]).stdout)
+                assert st["ipc"]["idle_evictions"] >= 1, f"Expected idle_evictions >= 1, got {st['ipc']}"
+                assert st["tcp"]["frames_broadcast"] == 320
+                run_cmd(["./build-asan/serial-diag-ctl", "--sock", sock_path, "SHUTDOWN"])
+                gw.wait(timeout=5)
+                assert gw.returncode == 0
+                print(
+                    f"  -> PASS (16 TCP clients × 20 frames = 320 ok, frag IPC={ipc_ms:.1f}ms unblocked, "
+                    f"stalled IPC evicted={st['ipc']['idle_evictions']}, rss={st['rss_kb']} KiB)"
+                )
+            finally:
+                os.close(dev_fd)
+                stalled_ipc.close()
+                frag_ipc.close()
+                for c in clients:
+                    c.close()
+        finally:
+            if gw.poll() is None:
+                gw.terminate()
+            socat.kill()
+            socat.wait(timeout=3)
+
+
+def stage8_arm64_cross_compile_and_qemu() -> None:
+    print("[Stage 8] ARM64 cross-compilation & REAL QEMU aarch64 instruction execution...")
     user_tcs = sorted(
-        glob.glob(os.path.expanduser("~/.local/toolchains/*/bin/aarch64-*-linux-gnu-g++"))
-        + glob.glob(os.path.expanduser("~/.local/toolchains/*/*/bin/aarch64-*-linux-gnu-g++"))
+        glob.glob(os.path.expanduser("~/.local/toolchains/*/bin/aarch64-*-linux-gnu-gcc"))
+        + glob.glob(os.path.expanduser("~/.local/toolchains/*/*/bin/aarch64-*-linux-gnu-gcc"))
     )
-    has_sys = subprocess.run(["which", "aarch64-linux-gnu-g++"], capture_output=True).returncode == 0
+    has_sys = subprocess.run(["which", "aarch64-linux-gnu-gcc"], capture_output=True).returncode == 0
     if not user_tcs and not has_sys:
         print("  -> SKIP (no ARM64 cross-compiler installed yet)")
         return
+
     run_cmd(["cmake", "-S", ".", "-B", "build-arm64", "-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake"])
     run_cmd(["cmake", "--build", "build-arm64", "-j"])
-    bins = ["build-arm64/linux-serial-test", "build-arm64/serial-diagd", "build-arm64/serial-diag-ctl", "build-arm64/test_cpp_gateway"]
+    bins = [
+        "build-arm64/linux-serial-test",
+        "build-arm64/serial-diagd",
+        "build-arm64/serial-diag-ctl",
+        "build-arm64/test_cpp_gateway",
+    ]
     file_out = run_cmd(["file", *bins]).stdout
     for b in bins:
         assert "ARM aarch64" in file_out, f"Missing ARM aarch64 ELF in:\n{file_out}"
-    print("  -> PASS (all 4 ARM64 ELF binaries verified):")
-    for line in file_out.strip().splitlines():
-        print("     ", line[:110])
+    print("  -> ELF check PASS (all ARM64 binaries built)")
+
+    # Locate qemu-aarch64-static or qemu-aarch64 and sysroot for real ARM64 execution!
+    qemu = None
+    for cand in (os.path.expanduser("~/.local/bin/qemu-aarch64-static"), "qemu-aarch64-static", "qemu-aarch64"):
+        if os.path.isfile(cand) or subprocess.run(["which", cand], capture_output=True).returncode == 0:
+            qemu = cand
+            break
+    if not qemu:
+        print("  -> QEMU SKIP (install qemu-aarch64-static to execute ARM64 binaries)")
+        return
+
+    arm_gcc = user_tcs[0] if user_tcs else "aarch64-linux-gnu-gcc"
+    sysroot = run_cmd([arm_gcc, "--print-sysroot"]).stdout.strip()
+    if not sysroot or not os.path.isdir(sysroot):
+        sysroot = "/usr/aarch64-linux-gnu"
+
+    arm_tests = [
+        "build-arm64/test_crc16",
+        "build-arm64/test_protocol",
+        "build-arm64/test_parser",
+        "build-arm64/test_proto_io",
+        "build-arm64/test_proto_txn",
+        "build-arm64/test_proto_diag",
+        "build-arm64/test_cpp_gateway",
+    ]
+    for tbin in arm_tests:
+        run_cmd([qemu, "-L", sysroot, tbin])
+    # Also execute ARM64 linux-serial-test --replay on real fixture!
+    run_cmd([
+        qemu, "-L", sysroot, "build-arm64/linux-serial-test",
+        "--replay", "tests/fixtures/03_garbage_badcrc_recover.bin", "--replay-chunk", "3",
+    ])
+    print(f"  -> PASS (QEMU aarch64 executed all 7 ARM64 unit test suites + ARM64 --replay cleanly!)")
 
 
 def main() -> int:
@@ -450,8 +570,9 @@ def main() -> int:
     stage4_slow_client_isolation()
     stage5_ipc_query_and_fault_responder()
     stage6_strace_zero_busywait_and_signalfd()
-    stage7_arm64_cross_compile()
-    print("\n=== ALL 7 PROJECT-1 v2 GATEWAY REGRESSION STAGES PASSED ===")
+    stage7_stalled_ipc_and_16client_fanout()
+    stage8_arm64_cross_compile_and_qemu()
+    print("\n=== ALL 8 PROJECT-1 v2 GATEWAY + ARM64 QEMU REGRESSION STAGES PASSED ===")
     return 0
 
 

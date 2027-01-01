@@ -17,6 +17,7 @@ void print_usage(const char *prog) {
               << "  --no-tcp                  Disable TCP broadcast server\n"
               << "  --tcp-format <json|raw>   TCP stream format (default: json)\n"
               << "  --ipc-sock <path>         Unix Domain Socket path (default: /tmp/serial-diagd.sock)\n"
+              << "  --ipc-idle-ms <ms>        Idle timeout ms to evict stalled IPC clients (default: 2000)\n"
               << "  --max-client-queue <B>    Per-client bounded TX buffer bytes (default: 8192)\n"
               << "  --slow-policy <policy>    drop-oldest | disconnect (default: drop-oldest)\n"
               << "  --client-sndbuf <B>       Optional TCP SO_SNDBUF override (default: 0=OS default)\n"
@@ -63,6 +64,8 @@ int main(int argc, char **argv) {
                                             : serial_diag::TcpFormat::JsonLines;
         } else if (arg == "--ipc-sock") {
             cfg.ipc_socket_path = need_val("--ipc-sock");
+        } else if (arg == "--ipc-idle-ms") {
+            cfg.ipc_idle_timeout_ms = std::atoi(need_val("--ipc-idle-ms"));
         } else if (arg == "--max-client-queue") {
             cfg.max_client_queue_bytes = static_cast<size_t>(std::atoll(need_val("--max-client-queue")));
         } else if (arg == "--slow-policy") {

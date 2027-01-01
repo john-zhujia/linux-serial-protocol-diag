@@ -20,6 +20,9 @@ namespace serial_diag {
 
 namespace {
 
+constexpr size_t kMaxIpcRxBytes = 4096u;
+constexpr size_t kMaxRttSamples = 8192u;
+
 class DropOldestPolicy final : public ISlowClientPolicy {
 public:
     const char *name() const noexcept override { return "drop-oldest"; }
@@ -33,8 +36,6 @@ public:
             return BackpressureAction::DroppedOldest;
         }
         bool dropped = false;
-        // Preserve front item if partially transmitted (caller enforces offset==0 check if needed);
-        // drop oldest complete unsent items first.
         while (!queue.empty() && queued_bytes + incoming_bytes > max_bytes) {
             queued_bytes -= queue.front().size();
             queue.pop_front();
@@ -127,16 +128,13 @@ DiagGateway::DiagGateway(GatewayConfig cfg)
 }
 
 DiagGateway::~DiagGateway() {
-    // Cleanly remove all monitored fds before closing them.
-    std::vector<int> client_fds;
-    client_fds.reserve(tcp_clients_.size());
-    for (const auto &kv : tcp_clients_) {
-        client_fds.push_back(kv.first);
-    }
-    for (int cfd : client_fds) {
-        reactor_.del_fd(cfd);
-    }
+    std::vector<int> fds;
+    fds.reserve(tcp_clients_.size() + ipc_clients_.size());
+    for (const auto &kv : tcp_clients_) fds.push_back(kv.first);
+    for (const auto &kv : ipc_clients_) fds.push_back(kv.first);
+    for (int fd : fds) reactor_.del_fd(fd);
     tcp_clients_.clear();
+    ipc_clients_.clear();
 
     if (serial_fd_.valid()) {
         reactor_.del_fd(serial_fd_.get());
@@ -252,7 +250,6 @@ bool DiagGateway::setup_ipc_listener(std::string *err_out) {
 }
 
 bool DiagGateway::start(int injected_serial_fd, bool install_signals, std::string *err_out) {
-    // Ignore SIGPIPE process-wide so disconnected TCP/UDS peers yield EPIPE cleanly.
     (void)::signal(SIGPIPE, SIG_IGN);
 
     if (!reactor_.init(err_out)) {
@@ -367,13 +364,11 @@ bool DiagGateway::trigger_query(uint8_t *out_seq, std::string *err_out) {
     pending_query_seq_ = req.seq;
     if (out_seq) *out_seq = req.seq;
 
-    // Try immediate non-blocking write; if short-write/EAGAIN, arm EPOLLOUT.
     on_serial_writable();
     return true;
 }
 
 void DiagGateway::on_serial_events(uint32_t events) {
-    // Always drain EPOLLIN BEFORE handling EPOLLHUP so trailing frames are never lost!
     if (events & EPOLLIN) {
         on_serial_readable();
     }
@@ -410,8 +405,6 @@ void DiagGateway::on_serial_readable() {
         }
         if (n == 0) {
             if (serial_is_tty_) {
-                // On Linux TTY/PTY with VMIN=0, VTIME=0, read()==0 means buffer drained (not EOF);
-                // true PTY hangup is delivered via EPOLLHUP or read()==-1 (EIO).
                 return;
             }
             ++stats_.serial_hangups;
@@ -423,7 +416,6 @@ void DiagGateway::on_serial_readable() {
         }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-        // Linux PTY peer closed returns EIO
         if (errno == EIO) {
             ++stats_.serial_hangups;
             reactor_.del_fd(serial_fd_.get());
@@ -445,7 +437,6 @@ void DiagGateway::on_serial_writable() {
     int st = proto_tx_flush(&tx_buf_, serial_fd_.get(), nullptr, &written_now);
     stats_.tx_bytes += written_now;
     if (st == PROTO_TX_COMPLETE && pending_query_tx_) {
-        // Start monotonic deadline strictly AFTER full frame has been handed to kernel!
         (void)proto_txn_start_request(&txn_, pending_query_seq_, monotonic_now_ms());
         pending_query_tx_ = false;
     }
@@ -466,7 +457,11 @@ void DiagGateway::handle_decoded_frame(const proto_frame_t &frame, int64_t now_m
         int64_t rtt_ms = -1;
         int res = proto_txn_on_response(&txn_, frame.seq, now_ms, &rtt_ms);
         if (res == PROTO_RSP_MATCHED && rtt_ms >= 0) {
-            stats_.rtt_samples_ms.push_back(rtt_ms);
+            if (stats_.rtt_samples_ms.size() < kMaxRttSamples) {
+                stats_.rtt_samples_ms.push_back(rtt_ms);
+            } else {
+                stats_.rtt_samples_ms[txn_.stats.responses_matched % kMaxRttSamples] = rtt_ms;
+            }
         }
     } else {
         ++stats_.unknown_frames;
@@ -511,8 +506,6 @@ void DiagGateway::broadcast_frame_to_tcp(const proto_frame_t &frame,
         int cfd = kv.first;
         TcpClient &client = *kv.second;
 
-        // If front chunk is mid-transmission, only drop items AFTER front so wire stream stays valid!
-        std::deque<std::vector<uint8_t>> tail_backup;
         bool had_partial_front = (!client.tx_queue.empty() && client.front_offset > 0);
         std::vector<uint8_t> saved_front;
         if (had_partial_front) {
@@ -591,7 +584,6 @@ void DiagGateway::on_tcp_accept() {
 
 void DiagGateway::on_tcp_client_events(int client_fd, uint32_t events) {
     if (events & EPOLLIN) {
-        // Drain client input or detect clean FIN close
         char sink[256];
         for (;;) {
             ssize_t n = ::recv(client_fd, sink, sizeof(sink), MSG_DONTWAIT);
@@ -647,7 +639,6 @@ void DiagGateway::flush_tcp_client(int client_fd) {
         return;
     }
 
-    // Queue drained: immediately disarm EPOLLOUT to prevent level-triggered busy-wait!
     if (client.epollout_armed) {
         (void)reactor_.mod_fd(client_fd, EPOLLIN | EPOLLRDHUP);
         client.epollout_armed = false;
@@ -665,47 +656,143 @@ void DiagGateway::close_tcp_client(int client_fd, bool due_to_slow) {
     }
 }
 
+/* ==================== 100% Non-Blocking Async Unix Socket IPC ==================== */
+
 void DiagGateway::on_ipc_accept() {
     for (;;) {
-        int cfd = ::accept4(ipc_listen_fd_.get(), nullptr, nullptr, SOCK_CLOEXEC);
+        int cfd = ::accept4(ipc_listen_fd_.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             break;
         }
-        UniqueFd client(cfd);
-        struct timeval tv {};
-        tv.tv_sec = 0;
-        tv.tv_usec = 200000; // 200 ms bounded IPC read/write timeout
-        (void)::setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        (void)::setsockopt(client.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-        char req_buf[256];
-        ssize_t n = ::recv(client.get(), req_buf, sizeof(req_buf) - 1, 0);
-        if (n > 0) {
-            req_buf[n] = '\0';
-            std::string cmd(req_buf);
-            while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r' || cmd.back() == ' ')) {
-                cmd.pop_back();
-            }
-            std::string reply = process_ipc_command(cmd) + "\n";
-            size_t off = 0;
-            while (off < reply.size()) {
-                ssize_t w = ::send(client.get(), reply.data() + off, reply.size() - off, MSG_NOSIGNAL);
-                if (w > 0) {
-                    off += static_cast<size_t>(w);
-                } else if (w < 0 && errno == EINTR) {
-                    continue;
-                } else {
-                    break;
-                }
-            }
+        auto client = std::make_unique<IpcClient>();
+        client->fd.reset(cfd);
+        client->last_active_ms = monotonic_now_ms();
+        if (!reactor_.add_fd(cfd, EPOLLIN | EPOLLRDHUP,
+                             [this, cfd](uint32_t ev) { on_ipc_client_events(cfd, ev); })) {
+            continue;
         }
+        ipc_clients_.emplace(cfd, std::move(client));
+        stats_.ipc_clients_active = ipc_clients_.size();
     }
 }
 
-std::string DiagGateway::process_ipc_command(const std::string &cmd_line) {
+void DiagGateway::on_ipc_client_events(int client_fd, uint32_t events) {
+    auto it = ipc_clients_.find(client_fd);
+    if (it == ipc_clients_.end()) return;
+    IpcClient &client = *it->second;
+
+    if (events & EPOLLIN) {
+        char buf[512];
+        for (;;) {
+            ssize_t n = ::recv(client_fd, buf, sizeof(buf), MSG_DONTWAIT);
+            if (n > 0) {
+                client.last_active_ms = monotonic_now_ms();
+                if (client.rx_buf.size() + static_cast<size_t>(n) > kMaxIpcRxBytes) {
+                    close_ipc_client(client_fd, false);
+                    return;
+                }
+                client.rx_buf.append(buf, static_cast<size_t>(n));
+
+                // Process first complete newline-delimited command
+                size_t nl = client.rx_buf.find('\n');
+                if (nl != std::string::npos) {
+                    std::string cmd = client.rx_buf.substr(0, nl);
+                    client.rx_buf.erase(0, nl + 1);
+                    while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == ' ')) {
+                        cmd.pop_back();
+                    }
+                    bool want_shutdown = false;
+                    std::string reply = process_ipc_command(cmd, &want_shutdown) + "\n";
+                    client.tx_buf.append(reply);
+                    client.close_after_flush = true;
+                    if (want_shutdown) {
+                        client.shutdown_after_flush = true;
+                    }
+                    flush_ipc_client(client_fd);
+                    return; // client may already be closed & erased after flush
+                }
+                continue;
+            }
+            if (n == 0) {
+                close_ipc_client(client_fd, false);
+                return;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            close_ipc_client(client_fd, false);
+            return;
+        }
+    }
+
+    if (events & EPOLLOUT) {
+        flush_ipc_client(client_fd);
+        return;
+    }
+
+    if (events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
+        close_ipc_client(client_fd, false);
+    }
+}
+
+void DiagGateway::flush_ipc_client(int client_fd) {
+    auto it = ipc_clients_.find(client_fd);
+    if (it == ipc_clients_.end()) return;
+    IpcClient &client = *it->second;
+
+    while (client.tx_offset < client.tx_buf.size()) {
+        const char *ptr = client.tx_buf.data() + client.tx_offset;
+        size_t rem = client.tx_buf.size() - client.tx_offset;
+        ssize_t n = ::send(client_fd, ptr, rem, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            client.last_active_ms = monotonic_now_ms();
+            client.tx_offset += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (!client.epollout_armed) {
+                (void)reactor_.mod_fd(client_fd, EPOLLIN | EPOLLRDHUP | EPOLLOUT);
+                client.epollout_armed = true;
+            }
+            return;
+        }
+        close_ipc_client(client_fd, false);
+        return;
+    }
+
+    // All reply bytes flushed!
+    bool do_shutdown = client.shutdown_after_flush;
+    bool do_close = client.close_after_flush;
+    client.tx_buf.clear();
+    client.tx_offset = 0;
+    if (client.epollout_armed) {
+        (void)reactor_.mod_fd(client_fd, EPOLLIN | EPOLLRDHUP);
+        client.epollout_armed = false;
+    }
+    if (do_close) {
+        close_ipc_client(client_fd, false);
+    }
+    if (do_shutdown) {
+        stop("ipc_shutdown");
+    }
+}
+
+void DiagGateway::close_ipc_client(int client_fd, bool due_to_idle) {
+    auto it = ipc_clients_.find(client_fd);
+    if (it == ipc_clients_.end()) return;
+    reactor_.del_fd(client_fd);
+    ipc_clients_.erase(it);
+    stats_.ipc_clients_active = ipc_clients_.size();
+    if (due_to_idle) {
+        ++stats_.ipc_idle_evictions;
+    }
+}
+
+std::string DiagGateway::process_ipc_command(const std::string &cmd_line, bool *want_shutdown) {
     ++stats_.ipc_commands_served;
+    if (want_shutdown) *want_shutdown = false;
     if (cmd_line == "STATUS" || cmd_line == "STATS_JSON") {
         return build_stats_json();
     }
@@ -729,7 +816,8 @@ std::string DiagGateway::process_ipc_command(const std::string &cmd_line) {
         return "{\"ok\":true,\"cmd\":\"RESET_STATS\"}";
     }
     if (cmd_line == "SHUTDOWN") {
-        stop("ipc_shutdown");
+        if (want_shutdown) *want_shutdown = true;
+        stats_.exit_reason = "ipc_shutdown";
         return "{\"ok\":true,\"cmd\":\"SHUTDOWN\"}";
     }
     return "{\"ok\":false,\"error\":\"unknown_command\",\"supported\":[\"STATUS\",\"QUERY\",\"RESET_STATS\",\"SHUTDOWN\"]}";
@@ -738,6 +826,20 @@ std::string DiagGateway::process_ipc_command(const std::string &cmd_line) {
 void DiagGateway::on_timer_tick() {
     int64_t now_ms = monotonic_now_ms();
     (void)proto_txn_check_timeout(&txn_, now_ms, nullptr);
+
+    // Evict stalled IPC clients without ever blocking the Reactor
+    if (cfg_.ipc_idle_timeout_ms > 0 && !ipc_clients_.empty()) {
+        std::vector<int> stale;
+        for (const auto &kv : ipc_clients_) {
+            if (now_ms - kv.second->last_active_ms >= cfg_.ipc_idle_timeout_ms) {
+                stale.push_back(kv.first);
+            }
+        }
+        for (int fd : stale) {
+            close_ipc_client(fd, true);
+        }
+    }
+
     if (cfg_.auto_query_ms > 0 && (now_ms - last_auto_query_ms_) >= cfg_.auto_query_ms) {
         if (trigger_query(nullptr, nullptr)) {
             last_auto_query_ms_ = now_ms;
@@ -803,7 +905,9 @@ std::string DiagGateway::build_stats_json() const {
         << "\"slow_disconnects\":" << stats_.tcp_slow_disconnects
         << "},"
         << "\"ipc\":{"
-        << "\"commands_served\":" << stats_.ipc_commands_served
+        << "\"commands_served\":" << stats_.ipc_commands_served << ","
+        << "\"clients_active\":" << stats_.ipc_clients_active << ","
+        << "\"idle_evictions\":" << stats_.ipc_idle_evictions
         << "}"
         << "}";
     return oss.str();

@@ -27,6 +27,15 @@ target_link_libraries(linux-serial-test PRIVATE serial_proto_core rt)
 
 set(ALL_SANITIZED_TARGETS serial_proto_core linux-serial-test)
 
+if(BUILD_TESTS)
+    foreach(CTEST IN ITEMS test_crc16 test_protocol test_parser test_proto_io test_proto_txn test_proto_diag)
+        add_executable("${CTEST}" "tests/${CTEST}.c")
+        target_link_libraries("${CTEST}" PRIVATE serial_proto_core rt)
+        target_compile_options("${CTEST}" PRIVATE -Wall -Wextra -Werror)
+        list(APPEND ALL_SANITIZED_TARGETS "${CTEST}")
+    endforeach()
+endif()
+
 # v2 C++17 epoll + timerfd + signalfd + TCP + Unix Domain Socket IPC gateway
 if(BUILD_CPP_GATEWAY)
     add_library(serial_gateway_core STATIC
