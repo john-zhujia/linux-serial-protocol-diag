@@ -63,6 +63,7 @@ public:
 
 private:
     struct FdEntry {
+        int fd = -1;
         uint32_t events = 0;
         EventCallback cb;
     };
@@ -74,10 +75,14 @@ private:
     sigset_t old_sigmask_ {};
     bool running_ = false;
 
+    uint64_t next_token_ = 1;
     uint64_t epoll_wait_calls_ = 0;
     uint64_t epoll_events_dispatched_ = 0;
 
-    std::unordered_map<int, FdEntry> entries_;
+    // Keyed by monotonic 64-bit generation token (stored in epoll_event.data.u64)
+    // to eliminate ABA / stale-FD-reuse event dispatch within a single epoll_wait batch.
+    std::unordered_map<uint64_t, FdEntry> entries_;
+    std::unordered_map<int, uint64_t> fd_to_token_;
 };
 
 } // namespace serial_diag

@@ -38,6 +38,7 @@ public:
     int release() noexcept { return std::exchange(fd_, -1); }
 
     void reset(int new_fd = -1) noexcept {
+        if (fd_ == new_fd) return;
         if (fd_ >= 0) {
             ::close(fd_);
         }
@@ -54,9 +55,8 @@ inline bool set_nonblocking_cloexec(int fd) noexcept {
     if (flags < 0) return false;
     if (::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
     int fd_flags = ::fcntl(fd, F_GETFD, 0);
-    if (fd_flags >= 0) {
-        (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
-    }
+    if (fd_flags < 0) return false;
+    if (::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) < 0) return false;
     return true;
 }
 

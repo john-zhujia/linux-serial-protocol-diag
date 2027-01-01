@@ -28,4 +28,8 @@ jobs:
           cmake -S . -B build-arm64 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake
           cmake --build build-arm64 -j
           file build-arm64/linux-serial-test build-arm64/serial-diagd build-arm64/serial-diag-ctl
-          qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/test_cpp_gateway
+          for t in test_crc16 test_protocol test_parser test_proto_io test_proto_txn test_proto_diag test_cpp_gateway; do
+            qemu-aarch64 -L /usr/aarch64-linux-gnu "./build-arm64/$t"
+          done
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/linux-serial-test \
+            --replay tests/fixtures/03_garbage_badcrc_recover.bin --replay-chunk 3

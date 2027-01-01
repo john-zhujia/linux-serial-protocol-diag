@@ -115,7 +115,7 @@ strace -c ./build/linux-serial-test -p /dev/pts/X -m -n \
 ## 5. 验证边界与实测证据声明
 
 1. **离线单测与 PTY 回归（100% 自动化可复现）**：验证协议编解码、CRC-16、字节流重同步、非阻塞短写/`EAGAIN`/`EINTR`、`poll()` 无忙等、`CLOCK_MONOTONIC` 超时/迟到/重复应答隔离、`POLLHUP`/`SIGINT` 退出与 ASan/UBSan 零内存错误。PTY **不替代**真实 UART 的波特率偏差、时钟漂移与电气噪声测试。
-2. **真实物理串口硬件回环（已实测）**：在 USB 转 TTL（`cdc_acm` `/dev/ttyACM0`，115200 bps，短接 `TXD ↔ RXD`）上完成 `--proto` 连续 4 帧（60 B）收发，观测到 15 B 帧被硬件自然拆成 15 次单字节 `read()`，增量状态机跨 60 次分片读取零错误拼包（详见 [docs/v1-regression.md](docs/v1-regression.md#L76-L99)）。
+2. **真实物理串口硬件回环（已实测）**：在 USB 转 TTL（`cdc_acm` `/dev/ttyACM0`，115200 bps，短接 `TXD ↔ RXD`）上完成 `--proto` 连续 4 帧（60 B）收发，观测到 15 B 帧被硬件自然拆成 15 次单字节 `read()`，增量状态机跨 60 次分片读取零错误拼包（详见 [docs/v1-regression.md](docs/v1-regression.md#L94-L114)）。
 3. **STM32F103C8T6 双机联调（硬件选做项）**：本仓库已具备完整的二进制帧收发与故障诊断能力；接入 STM32 发帧联调时直接使用 `--proto` / `--proto-req` 指向 `/dev/ttyUSB0` 或 `/dev/ttyACM0` 即可，不阻塞后续项目推进。
 
 ---
@@ -137,15 +137,15 @@ strace -c ./build/linux-serial-test -p /dev/pts/X -m -n \
 
 ## 7. v2 架构升级：C++17 `epoll` 守护网关、TCP 多客户端背压隔离、Unix IPC 与 ARM64 交叉编译
 
-在完全保留 v1 纯 C99 协议核（`serial_proto_core`）与上游 CLI 兼容的前提下，新增约 650 行现代 C++17 服务层（`cpp/`，`-std=c++17 -Wall -Wextra -Wpedantic -Werror`），直接补齐深圳嵌入式 Linux 应用岗高频考察的 **C++17 OOP/设计模式、`epoll` + `timerfd` + `signalfd`、TCP 并发、Unix Domain Socket IPC、`systemd` 守护化与 ARM64 交叉编译**：
+在完全保留 v1 纯 C99 协议核（`serial_proto_core`，`-std=c99 -Wall -Wextra -Wpedantic -Werror`）与上游 CLI 兼容的前提下，新增约 1,980 行现代 C++17 服务层（`cpp/`，`-std=c++17 -Wall -Wextra -Wpedantic -Werror`，且在 `-Wshadow -Wconversion -Wnull-dereference -Wformat=2 -Wnon-virtual-dtor -Woverloaded-virtual` 下 x86_64/ARM64 均 0 告警），直接补齐深圳嵌入式 Linux 应用岗高频考察的 **C++17 OOP/设计模式、`epoll` + `timerfd` + `signalfd`、TCP 并发、Unix Domain Socket IPC、`systemd` 守护化与 ARM64 交叉编译**：
 
 | 新增模块 | 文件 | 核心能力 |
 | --- | --- | --- |
-| **RAII 资源管理** | `cpp/unique_fd.hpp` | `UniqueFd`（Rule of Five 禁拷贝仅移动）、`O_NONBLOCK|FD_CLOEXEC` 封装、`CLOCK_MONOTONIC` 微秒时钟、`/proc/self/status` `VmRSS` 监控 |
-| **Linux `epoll` Reactor** | `cpp/epoll_reactor.hpp/.cpp` | 统一托管串口/PTY、TCP 监听与客户端、Unix Socket IPC、`timerfd` 定时心跳与 `signalfd` 同步 `SIGINT`/`SIGTERM` 退出 |
-| **多客户端网关 & 设计模式** | `cpp/diag_gateway.hpp/.cpp` | **Observer 模式**广播串口遥测至多 TCP 客户端；**Strategy 模式**（`DropOldest` / `DisconnectSlow`）每连接独立有界发送缓冲防慢客户端拖垮主循环；动态挂摘 `EPOLLOUT`；修复 Linux TTY `VMIN=0` `read()==0` 误判 EOF 陷阱；Unix Socket IPC 控制面（`STATUS`/`QUERY`/`RESET_STATS`/`SHUTDOWN`）与 RTT P50/P95/P99 统计 |
-| **守护进程与 IPC CLI** | `cpp/serial_diagd_main.cpp`、`cpp/serial_diag_ctl_main.cpp`、`deploy/serial-diagd.service` | `serial-diagd` 守护服务、`serial-diag-ctl` IPC 控制端与生产级 `systemd` 服务配置 |
-| **ARM64 交叉编译 & CI** | `cmake/toolchain-aarch64.cmake`、`.github/workflows/ci.yml` | `aarch64` CMake 工具链文件与 GitHub Actions 自动化 CI |
+| **RAII 资源管理** | `cpp/unique_fd.hpp` | `UniqueFd`（Rule of Five 禁拷贝仅移动、自复位保护）、`O_NONBLOCK|FD_CLOEXEC` 封装、`CLOCK_MONOTONIC` 微秒时钟、`/proc/self/status` `VmRSS` 监控 |
+| **Linux `epoll` Reactor** | `cpp/epoll_reactor.hpp/.cpp` | 统一托管串口/PTY、TCP 监听与客户端、Unix Socket IPC、`timerfd` 定时心跳与 `signalfd`（`pthread_sigmask`）同步退出；引入 **64 位单调 generation token**（`ev.data.u64`）根治同批次 `close + accept` FD 复用导致的 ABA 误派发 |
+| **多客户端网关 & 设计模式** | `cpp/diag_gateway.hpp/.cpp` | **Observer 模式**广播串口遥测（延迟擦除断连客户端杜绝 `unordered_map` 迭代器失效）；**Strategy 模式**（`DropOldest` / `DisconnectSlow`，无符号溢出安全）每连接独立有界缓冲隔离慢客户端；动态挂摘 `EPOLLOUT`；修复 Linux TTY `VMIN=0` `read()==0` 误判 EOF、`PROTO_TX_ERR` 写错止旋与 `RESET_STATS` 保半帧；客户端数上限 + `EMFILE` idle-fd 排空；Unix Socket IPC 控制面（`flock` 防多实例劫持、`0600` 权限、半包/半关闭安全）与 RTT P50/P95/P99 统计 |
+| **守护进程与 IPC CLI** | `cpp/serial_diagd_main.cpp`、`cpp/serial_diag_ctl_main.cpp`、`deploy/serial-diagd.service` | `serial-diagd`（严格 `strtoll` 参数校验）、`serial-diag-ctl`（完整循环发送 + 有界接收）与生产级 `systemd` 服务配置 |
+| **ARM64 交叉编译 & CI** | `cmake/toolchain-aarch64.cmake`、`.github/workflows/ci.yml` | `aarch64` CMake 工具链（显式 `Threads::Threads` 兼容旧版 ARM glibc）与 GitHub Actions 全量 QEMU CI |
 
 ### v2 一键 8 阶段回归与实测结果
 
@@ -154,8 +154,8 @@ python3 tests/run_v2_gateway_regression.py
 ```
 
 实测验收指标（`-Wall -Wextra -Wpedantic -Werror` + ASan/UBSan 零泄漏）：
-- **慢客户端背压隔离压测（800 帧突发，快/慢双 TCP 客户端并发）**：`drop-oldest` 模式下快客户端 **800/800（0 丢帧）**、慢端隔离丢弃 `614` 帧；`disconnect` 模式下快客户端 **800/800（0 丢帧）**、慢端自动断链隔离；
-- **100% 异步非阻塞 IPC + 16 路并发 + 100 KB 畸形流 Fuzz**：IPC 会话以 `SOCK_NONBLOCK` 托管于 `EpollReactor`（支持半包拼装、动态 `EPOLLOUT`、4 KB 长度防 OOM 与 `timerfd` 空闲剔除）；在恶意卡死 IPC 客户端挂起期间，16 路 TCP 并发广播 `320/320` 帧零卡顿、另一路半包 IPC 仅 `<1 ms` 响应且卡死连接自动剔除；`104,500 B` 随机畸形流 Fuzz 下 ASan/UBSan 零崩溃零泄漏；
-- **IPC 事务与 RTT 剖析**：通过 `serial-diag-ctl` 触发 6 次 PTY 混合故障 `QUERY`，实时统计 `rtt_p95 = 57.0 ms` 并精准隔离超时/迟到/重复应答；
-- **零忙等与有界退出**：`strace -c` 实测 1.0 s 空闲仅 **7 次 `epoll_wait`**；`signalfd` 处理 `SIGINT` 在 ASan/LSan 下 **15.5 ms** 优雅退出并自动清理 `.sock`（0 泄漏）；
+- **慢客户端背压隔离压测（800 帧突发，快/慢双 TCP 客户端并发）**：`drop-oldest` 模式下快客户端 **800/800（0 丢帧）**、慢端隔离丢弃 `616` 帧；`disconnect` 模式下快客户端 **800/800（0 丢帧）**、慢端自动断链隔离；
+- **100% 异步非阻塞 IPC + 16 路并发 + 100 KB 畸形流 Fuzz**：IPC 会话以 `SOCK_NONBLOCK` 托管于 `EpollReactor`（支持半包/半关闭拼装、动态 `EPOLLOUT`、4 KB 防 OOM、`flock` 多实例防抢占与 `timerfd` 空闲剔除）；在恶意卡死 IPC 客户端挂起期间，16 路 TCP 并发广播 `320/320` 帧零卡顿、另一路半包 IPC 仅 **`0.4 ms`** 响应且卡死连接自动剔除；`104,500 B` 畸形流 Fuzz、ABA 令牌复用单测、中途 TCP RST 广播单测在 ASan/UBSan 下零崩溃零泄漏；3.0 s 持续遥测 + 30 次 IPC 查询 `VmRSS` 稳态平直在 `3.94 MiB`（后半程 0 KiB 增长）；
+- **IPC 事务与 RTT 剖析**：通过 `serial-diag-ctl` 触发 6 次 PTY 混合故障 `QUERY`，实时统计 `rtt_p95 = 56.1 ms` 并精准隔离超时/迟到/重复应答；
+- **零忙等与有界退出**：`strace -c` 实测 1.0 s 空闲仅 **7 次 `epoll_wait`**；`signalfd` 处理 `SIGINT` 在 ASan/LSan 下 **`15.4 ms`** 优雅退出并自动清理 `.sock`/`.lock`（0 泄漏）；
 - **ARM64 交叉编译与 QEMU 真指令执行**：`aarch64-rpi3-linux-gnu-g++ 13.4.0` 编译全部目标，并通过 `qemu-aarch64-static` 在 ARM64 指令集下**真实跑通全部 7 组 C99/C++17 单元测试 + ARM64 `--replay` 回归**。

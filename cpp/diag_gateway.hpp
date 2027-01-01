@@ -60,6 +60,8 @@ struct GatewayConfig {
     std::string ipc_socket_path; // e.g. "/tmp/serial-diagd.sock" (empty disables IPC)
     int32_t ipc_idle_timeout_ms = 2000; // Evict stalled non-blocking IPC clients after idle timeout
     size_t max_client_queue_bytes = 8192;
+    size_t max_tcp_clients = 64;
+    size_t max_ipc_clients = 32;
     SlowPolicyKind slow_policy = SlowPolicyKind::DropOldest;
 
     int32_t rsp_timeout_ms = 500;
@@ -78,6 +80,7 @@ struct GatewayStats {
 
     uint64_t tcp_clients_total = 0;
     uint64_t tcp_clients_active = 0;
+    uint64_t tcp_clients_rejected = 0;
     uint64_t tcp_frames_broadcast = 0;
     uint64_t tcp_bytes_sent = 0;
     uint64_t tcp_slow_drops = 0;
@@ -85,6 +88,7 @@ struct GatewayStats {
 
     uint64_t ipc_commands_served = 0;
     uint64_t ipc_clients_active = 0;
+    uint64_t ipc_clients_rejected = 0;
     uint64_t ipc_idle_evictions = 0;
     uint64_t serial_hangups = 0;
 
@@ -171,7 +175,7 @@ private:
 
     void on_serial_events(uint32_t events);
     void on_serial_readable();
-    void on_serial_writable();
+    bool on_serial_writable();
     void update_serial_epoll_events();
 
     void handle_decoded_frame(const proto_frame_t &frame, int64_t now_ms);
@@ -182,7 +186,7 @@ private:
 
     void on_tcp_accept();
     void on_tcp_client_events(int client_fd, uint32_t events);
-    void flush_tcp_client(int client_fd);
+    bool flush_tcp_client(int client_fd, bool defer_close = false);
     void close_tcp_client(int client_fd, bool due_to_slow);
 
     void on_ipc_accept();
@@ -198,10 +202,13 @@ private:
     std::unique_ptr<ISlowClientPolicy> slow_policy_;
 
     UniqueFd serial_fd_;
+    UniqueFd idle_fd_; // Reserved /dev/null fd for EMFILE/ENFILE accept4 drain pattern
     bool serial_is_tty_ = false;
     bool serial_epollout_armed_ = false;
     UniqueFd tcp_listen_fd_;
     uint16_t bound_tcp_port_ = 0;
+    UniqueFd ipc_lock_fd_;
+    std::string ipc_lock_path_;
     UniqueFd ipc_listen_fd_;
     bool ipc_path_created_ = false;
 
@@ -214,6 +221,7 @@ private:
 
     int64_t started_at_ms_ = 0;
     int64_t last_auto_query_ms_ = 0;
+    size_t rtt_write_idx_ = 0;
 
     GatewayStats stats_ {};
     std::unordered_map<int, std::unique_ptr<TcpClient>> tcp_clients_;

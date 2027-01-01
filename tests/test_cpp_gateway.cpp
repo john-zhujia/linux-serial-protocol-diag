@@ -320,7 +320,7 @@ void test_fuzz_100k_corrupted_stream() {
 
         // Embed 1 valid frame preceded by false 0xAA sync byte
         chunk.push_back(0xAA);
-        auto good = make_telemetry_wire(static_cast<uint8_t>(f), 28000 + f, 1000, -25);
+        auto good = make_telemetry_wire(static_cast<uint8_t>(f), static_cast<uint16_t>(28000 + f), 1000, -25);
         chunk.insert(chunk.end(), good.begin(), good.end());
 
         size_t off = 0;
@@ -348,6 +348,218 @@ void test_fuzz_100k_corrupted_stream() {
               << ", bad_crc=" << gw.parser_stats().crc_errors << ")\n";
 }
 
+void test_flock_multi_instance_and_eof_ipc_and_mid_rst() {
+    int sv1[2] = {-1, -1}, sv2[2] = {-1, -1};
+    assert(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv1) == 0);
+    assert(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv2) == 0);
+    UniqueFd dev1(sv1[1]), dev2(sv2[1]);
+
+    std::string ipc_path = "/tmp/test_serial_flock_" + std::to_string(::getpid()) + ".sock";
+    GatewayConfig cfg1;
+    cfg1.tcp_bind = "127.0.0.1";
+    cfg1.tcp_port = 0;
+    cfg1.enable_tcp = true;
+    cfg1.ipc_socket_path = ipc_path;
+    cfg1.tick_ms = 20;
+
+    DiagGateway gw1(cfg1);
+    std::string err1;
+    assert(gw1.start(sv1[0], false, &err1));
+
+    // 1. Second instance on the same IPC socket MUST fail cleanly without hijacking gw1's socket!
+    GatewayConfig cfg2 = cfg1;
+    cfg2.enable_tcp = false;
+    DiagGateway gw2(cfg2);
+    std::string err2;
+    assert(!gw2.start(sv2[0], false, &err2));
+    assert(err2.find("already owns") != std::string::npos);
+
+    // 2. Send IPC command WITHOUT trailing newline followed by SHUT_WR -> gw1 must still serve it!
+    {
+        int ufd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        assert(ufd >= 0);
+        UniqueFd cli(ufd);
+        struct sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, ipc_path.c_str(), sizeof(addr.sun_path) - 1);
+        int rc = ::connect(cli.get(), reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr));
+        assert(rc == 0 || errno == EINPROGRESS);
+        assert(::send(cli.get(), "STATUS", 6, 0) == 6);
+        assert(::shutdown(cli.get(), SHUT_WR) == 0);
+        for (int i = 0; i < 6; ++i) gw1.step(10);
+        char reply[2048] = {};
+        ssize_t rn = ::recv(cli.get(), reply, sizeof(reply) - 1, 0);
+        assert(rn > 0 && std::string(reply).find("\"ok\":true") != std::string::npos);
+    }
+
+    // 3. Connect 3 TCP clients, hard-RST client #2 mid-broadcast -> must NOT invalidate iterator!
+    UniqueFd c1(connect_tcp_loopback(gw1.bound_tcp_port()));
+    UniqueFd c2(connect_tcp_loopback(gw1.bound_tcp_port()));
+    UniqueFd c3(connect_tcp_loopback(gw1.bound_tcp_port()));
+    assert(set_nonblocking_cloexec(c1.get()) && set_nonblocking_cloexec(c3.get()));
+    for (int i = 0; i < 4; ++i) gw1.step(5);
+    assert(gw1.stats().tcp_clients_active == 3);
+
+    struct linger lg {1, 0};
+    (void)::setsockopt(c2.get(), SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+    c2.reset(); // Immediate TCP RST
+
+    // Blast telemetry frames right after RST
+    for (uint8_t seq = 1; seq <= 10; ++seq) {
+        auto w = make_telemetry_wire(seq, 28100, 1000, 200);
+        assert(::write(dev1.get(), w.data(), w.size()) == static_cast<ssize_t>(w.size()));
+    }
+    for (int i = 0; i < 8; ++i) gw1.step(10);
+    assert(gw1.stats().tcp_clients_active == 2);
+
+    char b1[4096] = {}, b3[4096] = {};
+    ssize_t n1 = ::recv(c1.get(), b1, sizeof(b1) - 1, 0);
+    ssize_t n3 = ::recv(c3.get(), b3, sizeof(b3) - 1, 0);
+    assert(n1 > 0 && n3 > 0);
+    std::cout << "[PASS] test_flock_multi_instance_and_eof_ipc_and_mid_rst\n";
+}
+
+void test_round4_aba_token_reset_stats_tx_err_and_limits() {
+    // 1. UniqueFd self-reset must NOT close & dangle the fd
+    {
+        int p[2] = {-1, -1};
+        assert(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, p) == 0);
+        UniqueFd a(p[0]);
+        UniqueFd b(p[1]);
+        a.reset(a.get());
+        assert(a.valid() && ::fcntl(a.get(), F_GETFD) >= 0);
+    }
+
+    // 2. EpollReactor 64-bit generation token ABA protection:
+    // Both fdA and fdB are ready in the same epoll_wait batch; fdA closes fdB and creates fdC
+    // reusing fdB's exact integer fd number -> stale event for old fdB MUST NOT fire fdC's callback!
+    {
+        EpollReactor reactor;
+        assert(reactor.init());
+        int pa[2] = {-1, -1}, pb[2] = {-1, -1}, pc[2] = {-1, -1};
+        assert(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pa) == 0);
+        assert(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pb) == 0);
+        UniqueFd a_rd(pa[0]), a_wr(pa[1]);
+        UniqueFd b_rd(pb[0]), b_wr(pb[1]);
+
+        bool new_cb_fired = false;
+        bool old_b_fired = false;
+        int reused_fd = -1;
+        UniqueFd c_rd, c_wr;
+
+        auto make_a_cb = [&](uint32_t) {
+            char tmp[8];
+            ssize_t rn = ::read(a_rd.get(), tmp, sizeof(tmp));
+            assert(rn == 1);
+            int old_b_num = b_rd.get();
+            reactor.del_fd(old_b_num);
+            b_rd.reset(); // frees lowest available fd number (old_b_num)
+            assert(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pc) == 0);
+            c_rd.reset(pc[0]);
+            c_wr.reset(pc[1]);
+            reused_fd = c_rd.get();
+            assert(reactor.add_fd(reused_fd, EPOLLIN, [&](uint32_t) { new_cb_fired = true; }));
+        };
+
+        assert(reactor.add_fd(a_rd.get(), EPOLLIN, make_a_cb));
+        assert(reactor.add_fd(b_rd.get(), EPOLLIN, [&](uint32_t) { old_b_fired = true; }));
+        assert(::write(a_wr.get(), "A", 1) == 1);
+        assert(::write(b_wr.get(), "B", 1) == 1);
+        assert(reactor.step(50) >= 1);
+        assert(!new_cb_fired); // Even if reused_fd == old_b_num, stale token is dropped!
+        (void)old_b_fired;
+        (void)reused_fd;
+        if (c_rd.valid()) reactor.del_fd(c_rd.get());
+        if (a_rd.valid()) reactor.del_fd(a_rd.get());
+    }
+
+    // 3. Mid-frame RESET_STATS preserves active serial parser state + TCP client cap + SHUTDOWN reliability
+    {
+        int sv[2] = {-1, -1};
+        assert(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0);
+        UniqueFd dev(sv[1]);
+
+        std::string ipc_path = "/tmp/test_serial_r4_" + std::to_string(::getpid()) + ".sock";
+        GatewayConfig cfg;
+        cfg.tcp_bind = "127.0.0.1";
+        cfg.tcp_port = 0;
+        cfg.enable_tcp = true;
+        cfg.max_tcp_clients = 2;
+        cfg.ipc_socket_path = ipc_path;
+        cfg.tick_ms = 20;
+
+        DiagGateway gw(cfg);
+        CountingObserver obs;
+        gw.add_observer(&obs);
+        assert(gw.start(sv[0], false));
+
+        // 3a. Enforce max_tcp_clients = 2 (3rd client cleanly rejected)
+        UniqueFd t1(connect_tcp_loopback(gw.bound_tcp_port()));
+        UniqueFd t2(connect_tcp_loopback(gw.bound_tcp_port()));
+        UniqueFd t3(connect_tcp_loopback(gw.bound_tcp_port()));
+        for (int i = 0; i < 4; ++i) gw.step(5);
+        assert(gw.stats().tcp_clients_active == 2);
+        assert(gw.stats().tcp_clients_rejected >= 1);
+
+        // 3b. Split telemetry frame across RESET_STATS -> parser MUST keep mid-frame bytes intact!
+        auto full = make_telemetry_wire(9, 28123, 999, 150);
+        assert(::write(dev.get(), full.data(), 5) == 5);
+        for (int i = 0; i < 3; ++i) gw.step(5);
+
+        {
+            int ufd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            assert(ufd >= 0);
+            UniqueFd cli(ufd);
+            struct sockaddr_un addr {};
+            addr.sun_family = AF_UNIX;
+            std::strncpy(addr.sun_path, ipc_path.c_str(), sizeof(addr.sun_path) - 1);
+            int rc = ::connect(cli.get(), reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr));
+            assert(rc == 0 || errno == EINPROGRESS);
+            assert(::send(cli.get(), "RESET_STATS\n", 12, 0) == 12);
+            for (int i = 0; i < 4; ++i) gw.step(5);
+        }
+
+        assert(::write(dev.get(), full.data() + 5, full.size() - 5) == static_cast<ssize_t>(full.size() - 5));
+        for (int i = 0; i < 4; ++i) gw.step(5);
+        assert(obs.count == 1 && obs.last_seq == 9);
+        assert(gw.parser_stats().valid_frames == 1);
+        assert(gw.parser_stats().garbage_bytes == 0);
+
+        // 3c. Client sends SHUTDOWN\n and immediately closes before reading ack -> daemon MUST still stop!
+        {
+            int ufd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            assert(ufd >= 0);
+            UniqueFd cli(ufd);
+            struct sockaddr_un addr {};
+            addr.sun_family = AF_UNIX;
+            std::strncpy(addr.sun_path, ipc_path.c_str(), sizeof(addr.sun_path) - 1);
+            int rc = ::connect(cli.get(), reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr));
+            assert(rc == 0 || errno == EINPROGRESS);
+            assert(::send(cli.get(), "SHUTDOWN\n", 9, 0) == 9);
+        } // immediate close
+        for (int i = 0; i < 5; ++i) gw.step(5);
+        assert(gw.stats().exit_reason == "ipc_shutdown");
+    }
+
+    // 4. Serial TX error (PROTO_TX_ERR) must fail trigger_query() cleanly with zero EPOLLOUT livelock
+    {
+        int sv[2] = {-1, -1};
+        assert(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0);
+        ::close(sv[1]); // Peer already closed -> write() hits EPIPE -> PROTO_TX_ERR
+        GatewayConfig cfg;
+        cfg.enable_tcp = false;
+        cfg.tick_ms = 20;
+        DiagGateway gw(cfg);
+        assert(gw.start(sv[0], false));
+        std::string qerr;
+        assert(!gw.trigger_query(nullptr, &qerr));
+        assert(qerr == "serial_tx_error");
+        assert(gw.stats().exit_reason == "serial_tx_error");
+    }
+
+    std::cout << "[PASS] test_round4_aba_token_reset_stats_tx_err_and_limits\n";
+}
+
 } // namespace
 
 int main() {
@@ -356,6 +568,8 @@ int main() {
     test_gateway_observer_tcp_ipc_and_txn();
     test_async_ipc_fragmented_and_zero_blocking();
     test_fuzz_100k_corrupted_stream();
+    test_flock_multi_instance_and_eof_ipc_and_mid_rst();
+    test_round4_aba_token_reset_stats_tx_err_and_limits();
     std::cout << "ALL C++17 GATEWAY UNIT TESTS PASSED\n";
     return 0;
 }

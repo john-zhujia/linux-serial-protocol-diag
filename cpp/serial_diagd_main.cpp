@@ -1,11 +1,23 @@
 #include "diag_gateway.hpp"
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
 
 namespace {
+
+bool parse_i64_range(const char *s, int64_t lo, int64_t hi, int64_t *out) {
+    if (!s || *s == '\0') return false;
+    errno = 0;
+    char *end = nullptr;
+    long long v = std::strtoll(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0') return false;
+    if (v < lo || v > hi) return false;
+    *out = static_cast<int64_t>(v);
+    return true;
+}
 
 void print_usage(const char *prog) {
     std::cerr << "Usage: " << prog << " --port <serial_or_pty> [options]\n"
@@ -45,41 +57,64 @@ int main(int argc, char **argv) {
             return argv[++i];
         };
 
+        auto need_i64 = [&](const char *flag, int64_t lo, int64_t hi) -> int64_t {
+            const char *raw = need_val(flag);
+            int64_t v = 0;
+            if (!parse_i64_range(raw, lo, hi, &v)) {
+                std::cerr << "Invalid value for " << flag << ": '" << raw
+                          << "' (expected " << lo << ".." << hi << ")\n";
+                std::exit(1);
+            }
+            return v;
+        };
+
         if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return 0;
         } else if (arg == "--port") {
             cfg.serial_device = need_val("--port");
         } else if (arg == "--baud") {
-            cfg.baud_rate = std::atoi(need_val("--baud"));
+            cfg.baud_rate = static_cast<int>(need_i64("--baud", 9600, 921600));
         } else if (arg == "--tcp-bind") {
             cfg.tcp_bind = need_val("--tcp-bind");
         } else if (arg == "--tcp-port") {
-            cfg.tcp_port = static_cast<uint16_t>(std::atoi(need_val("--tcp-port")));
+            cfg.tcp_port = static_cast<uint16_t>(need_i64("--tcp-port", 0, 65535));
         } else if (arg == "--no-tcp") {
             cfg.enable_tcp = false;
         } else if (arg == "--tcp-format") {
             std::string fmt = need_val("--tcp-format");
-            cfg.tcp_format = (fmt == "raw") ? serial_diag::TcpFormat::RawBinary
-                                            : serial_diag::TcpFormat::JsonLines;
+            if (fmt == "raw") {
+                cfg.tcp_format = serial_diag::TcpFormat::RawBinary;
+            } else if (fmt == "json") {
+                cfg.tcp_format = serial_diag::TcpFormat::JsonLines;
+            } else {
+                std::cerr << "Invalid --tcp-format: '" << fmt << "' (expected json|raw)\n";
+                return 1;
+            }
         } else if (arg == "--ipc-sock") {
             cfg.ipc_socket_path = need_val("--ipc-sock");
         } else if (arg == "--ipc-idle-ms") {
-            cfg.ipc_idle_timeout_ms = std::atoi(need_val("--ipc-idle-ms"));
+            cfg.ipc_idle_timeout_ms = static_cast<int32_t>(need_i64("--ipc-idle-ms", 0, 3600000));
         } else if (arg == "--max-client-queue") {
-            cfg.max_client_queue_bytes = static_cast<size_t>(std::atoll(need_val("--max-client-queue")));
+            cfg.max_client_queue_bytes = static_cast<size_t>(need_i64("--max-client-queue", 64, 67108864));
         } else if (arg == "--slow-policy") {
             std::string p = need_val("--slow-policy");
-            cfg.slow_policy = (p == "disconnect") ? serial_diag::SlowPolicyKind::DisconnectSlow
-                                                  : serial_diag::SlowPolicyKind::DropOldest;
+            if (p == "disconnect") {
+                cfg.slow_policy = serial_diag::SlowPolicyKind::DisconnectSlow;
+            } else if (p == "drop-oldest") {
+                cfg.slow_policy = serial_diag::SlowPolicyKind::DropOldest;
+            } else {
+                std::cerr << "Invalid --slow-policy: '" << p << "' (expected drop-oldest|disconnect)\n";
+                return 1;
+            }
         } else if (arg == "--client-sndbuf") {
-            cfg.client_sndbuf_bytes = std::atoi(need_val("--client-sndbuf"));
+            cfg.client_sndbuf_bytes = static_cast<int32_t>(need_i64("--client-sndbuf", 0, 16777216));
         } else if (arg == "--rsp-timeout") {
-            cfg.rsp_timeout_ms = std::atoi(need_val("--rsp-timeout"));
+            cfg.rsp_timeout_ms = static_cast<int32_t>(need_i64("--rsp-timeout", 1, 600000));
         } else if (arg == "--tick-ms") {
-            cfg.tick_ms = std::atoi(need_val("--tick-ms"));
+            cfg.tick_ms = static_cast<int32_t>(need_i64("--tick-ms", 1, 60000));
         } else if (arg == "--auto-query-ms") {
-            cfg.auto_query_ms = std::atoi(need_val("--auto-query-ms"));
+            cfg.auto_query_ms = static_cast<int32_t>(need_i64("--auto-query-ms", 0, 3600000));
         } else if (arg == "--report") {
             report_path = need_val("--report");
         } else {

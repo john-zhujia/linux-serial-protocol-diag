@@ -11,7 +11,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sstream>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
@@ -36,7 +38,7 @@ public:
             return BackpressureAction::DroppedOldest;
         }
         bool dropped = false;
-        while (!queue.empty() && queued_bytes + incoming_bytes > max_bytes) {
+        while (!queue.empty() && queued_bytes > max_bytes - incoming_bytes) {
             queued_bytes -= queue.front().size();
             queue.pop_front();
             ++dropped_frames_out;
@@ -54,30 +56,30 @@ public:
                              size_t incoming_bytes,
                              size_t max_bytes,
                              uint64_t & /*dropped_frames_out*/) const override {
-        if (queued_bytes + incoming_bytes > max_bytes) {
+        if (incoming_bytes > max_bytes || queued_bytes > max_bytes - incoming_bytes) {
             return BackpressureAction::DisconnectClient;
         }
         return BackpressureAction::Accept;
     }
 };
 
-speed_t baud_to_speed(int baud) {
+bool baud_to_speed(int baud, speed_t *out) {
     switch (baud) {
-        case 9600:   return B9600;
-        case 19200:  return B19200;
-        case 38400:  return B38400;
-        case 57600:  return B57600;
-        case 115200: return B115200;
+        case 9600:   *out = B9600;   return true;
+        case 19200:  *out = B19200;  return true;
+        case 38400:  *out = B38400;  return true;
+        case 57600:  *out = B57600;  return true;
+        case 115200: *out = B115200; return true;
 #ifdef B230400
-        case 230400: return B230400;
+        case 230400: *out = B230400; return true;
 #endif
 #ifdef B460800
-        case 460800: return B460800;
+        case 460800: *out = B460800; return true;
 #endif
 #ifdef B921600
-        case 921600: return B921600;
+        case 921600: *out = B921600; return true;
 #endif
-        default:     return B115200;
+        default:     return false;
     }
 }
 
@@ -96,14 +98,22 @@ double compute_percentile(const std::vector<int64_t> &samples, double p) {
 std::string json_escape(const std::string &s) {
     std::string out;
     out.reserve(s.size() + 8);
-    for (char c : s) {
+    for (unsigned char c : s) {
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
-            default:   out.push_back(c); break;
+            default:
+                if (c < 0x20u) {
+                    char hex[8];
+                    std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned>(c));
+                    out += hex;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
         }
     }
     return out;
@@ -152,9 +162,23 @@ DiagGateway::~DiagGateway() {
         (void)::unlink(cfg_.ipc_socket_path.c_str());
         ipc_path_created_ = false;
     }
+    // Unlink lockfile while still holding LOCK_EX to close concurrent restart inode races
+    if (!ipc_lock_path_.empty()) {
+        (void)::unlink(ipc_lock_path_.c_str());
+        ipc_lock_path_.clear();
+    }
+    if (ipc_lock_fd_.valid()) {
+        (void)::flock(ipc_lock_fd_.get(), LOCK_UN);
+        ipc_lock_fd_.reset();
+    }
 }
 
 bool DiagGateway::open_serial_device(std::string *err_out) {
+    speed_t spd = B115200;
+    if (!baud_to_speed(cfg_.baud_rate, &spd)) {
+        if (err_out) *err_out = "unsupported baud rate: " + std::to_string(cfg_.baud_rate);
+        return false;
+    }
     int fd = ::open(cfg_.serial_device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         if (err_out) *err_out = "open serial '" + cfg_.serial_device + "' failed: " + std::strerror(errno);
@@ -163,13 +187,18 @@ bool DiagGateway::open_serial_device(std::string *err_out) {
     struct termios tio {};
     if (::tcgetattr(fd, &tio) == 0) {
         ::cfmakeraw(&tio);
-        speed_t spd = baud_to_speed(cfg_.baud_rate);
         ::cfsetispeed(&tio, spd);
         ::cfsetospeed(&tio, spd);
+        tio.c_cflag &= ~static_cast<tcflag_t>(CSTOPB | CRTSCTS);
         tio.c_cflag |= (CLOCAL | CREAD);
         tio.c_cc[VMIN] = 0;
         tio.c_cc[VTIME] = 0;
-        (void)::tcsetattr(fd, TCSANOW, &tio);
+        if (::tcsetattr(fd, TCSANOW, &tio) < 0) {
+            int e = errno;
+            ::close(fd);
+            if (err_out) *err_out = std::string("tcsetattr failed: ") + std::strerror(e);
+            return false;
+        }
     }
     serial_fd_.reset(fd);
     return true;
@@ -219,6 +248,27 @@ bool DiagGateway::setup_ipc_listener(std::string *err_out) {
         if (err_out) *err_out = "ipc_socket_path too long";
         return false;
     }
+    // Acquire non-blocking exclusive flock on <sock>.lock BEFORE unlinking any stale .sock
+    // so launching a second daemon never hijacks a running daemon's live Unix socket!
+    std::string lock_path = cfg_.ipc_socket_path + ".lock";
+    int lfd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lfd < 0) {
+        if (err_out) *err_out = "open ipc lockfile failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    if (::flock(lfd, LOCK_EX | LOCK_NB) < 0) {
+        int e = errno;
+        ::close(lfd);
+        if (err_out) {
+            *err_out = (e == EWOULDBLOCK)
+                ? ("another serial-diagd instance already owns " + cfg_.ipc_socket_path)
+                : (std::string("flock failed: ") + std::strerror(e));
+        }
+        return false;
+    }
+    ipc_lock_fd_.reset(lfd);
+    ipc_lock_path_ = lock_path;
+
     (void)::unlink(cfg_.ipc_socket_path.c_str());
 
     int ufd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -237,6 +287,7 @@ bool DiagGateway::setup_ipc_listener(std::string *err_out) {
         return false;
     }
     ipc_path_created_ = true;
+    (void)::chmod(cfg_.ipc_socket_path.c_str(), 0600);
     if (::listen(ufd, 16) < 0) {
         int e = errno;
         ::close(ufd);
@@ -252,20 +303,27 @@ bool DiagGateway::setup_ipc_listener(std::string *err_out) {
 bool DiagGateway::start(int injected_serial_fd, bool install_signals, std::string *err_out) {
     (void)::signal(SIGPIPE, SIG_IGN);
 
+    // Adopt injected_serial_fd upfront so ownership is consistent across all error paths.
+    if (injected_serial_fd >= 0) {
+        (void)set_nonblocking_cloexec(injected_serial_fd);
+        serial_fd_.reset(injected_serial_fd);
+    }
+
     if (!reactor_.init(err_out)) {
         return false;
     }
 
-    if (injected_serial_fd >= 0) {
-        (void)set_nonblocking_cloexec(injected_serial_fd);
-        serial_fd_.reset(injected_serial_fd);
-    } else if (!cfg_.serial_device.empty()) {
-        if (!open_serial_device(err_out)) {
+    idle_fd_.reset(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+
+    if (!serial_fd_.valid()) {
+        if (!cfg_.serial_device.empty()) {
+            if (!open_serial_device(err_out)) {
+                return false;
+            }
+        } else {
+            if (err_out) *err_out = "neither serial_device nor injected_serial_fd provided";
             return false;
         }
-    } else {
-        if (err_out) *err_out = "neither serial_device nor injected_serial_fd provided";
-        return false;
     }
 
     if (!reactor_.add_fd(serial_fd_.get(), EPOLLIN, [this](uint32_t ev) { on_serial_events(ev); })) {
@@ -364,7 +422,10 @@ bool DiagGateway::trigger_query(uint8_t *out_seq, std::string *err_out) {
     pending_query_seq_ = req.seq;
     if (out_seq) *out_seq = req.seq;
 
-    on_serial_writable();
+    if (!on_serial_writable()) {
+        if (err_out) *err_out = "serial_tx_error";
+        return false;
+    }
     return true;
 }
 
@@ -373,15 +434,13 @@ void DiagGateway::on_serial_events(uint32_t events) {
         on_serial_readable();
     }
     if ((events & EPOLLOUT) && serial_fd_.valid()) {
-        on_serial_writable();
+        (void)on_serial_writable();
     }
-    if (events & (EPOLLHUP | EPOLLERR)) {
+    if ((events & (EPOLLHUP | EPOLLERR)) && serial_fd_.valid()) {
         ++stats_.serial_hangups;
-        if (serial_fd_.valid()) {
-            reactor_.del_fd(serial_fd_.get());
-            serial_fd_.reset();
-            serial_epollout_armed_ = false;
-        }
+        reactor_.del_fd(serial_fd_.get());
+        serial_fd_.reset();
+        serial_epollout_armed_ = false;
         stop("serial_hangup");
     }
 }
@@ -416,31 +475,43 @@ void DiagGateway::on_serial_readable() {
         }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-        if (errno == EIO) {
-            ++stats_.serial_hangups;
-            reactor_.del_fd(serial_fd_.get());
-            serial_fd_.reset();
-            serial_epollout_armed_ = false;
-            stop("serial_hangup");
-            return;
-        }
+        // Fatal read error (EIO, ENODEV, ENXIO on USB-serial unplug, EBADF, etc.)
+        ++stats_.serial_hangups;
+        reactor_.del_fd(serial_fd_.get());
+        serial_fd_.reset();
+        serial_epollout_armed_ = false;
+        stop("serial_hangup");
         return;
     }
 }
 
-void DiagGateway::on_serial_writable() {
+bool DiagGateway::on_serial_writable() {
     if (!serial_fd_.valid() || !proto_tx_has_pending(&tx_buf_)) {
         update_serial_epoll_events();
-        return;
+        return true;
     }
     size_t written_now = 0;
     int st = proto_tx_flush(&tx_buf_, serial_fd_.get(), nullptr, &written_now);
     stats_.tx_bytes += written_now;
+    if (st == PROTO_TX_ERR) {
+        // Clear pending TX state immediately to prevent EPOLLOUT 100% CPU livelock or txn wedge
+        proto_tx_init(&tx_buf_);
+        pending_query_tx_ = false;
+        ++stats_.serial_hangups;
+        if (serial_fd_.valid()) {
+            reactor_.del_fd(serial_fd_.get());
+            serial_fd_.reset();
+            serial_epollout_armed_ = false;
+        }
+        stop("serial_tx_error");
+        return false;
+    }
     if (st == PROTO_TX_COMPLETE && pending_query_tx_) {
         (void)proto_txn_start_request(&txn_, pending_query_seq_, monotonic_now_ms());
         pending_query_tx_ = false;
     }
     update_serial_epoll_events();
+    return true;
 }
 
 void DiagGateway::handle_decoded_frame(const proto_frame_t &frame, int64_t now_ms) {
@@ -460,7 +531,8 @@ void DiagGateway::handle_decoded_frame(const proto_frame_t &frame, int64_t now_m
             if (stats_.rtt_samples_ms.size() < kMaxRttSamples) {
                 stats_.rtt_samples_ms.push_back(rtt_ms);
             } else {
-                stats_.rtt_samples_ms[txn_.stats.responses_matched % kMaxRttSamples] = rtt_ms;
+                stats_.rtt_samples_ms[rtt_write_idx_] = rtt_ms;
+                rtt_write_idx_ = (rtt_write_idx_ + 1) % kMaxRttSamples;
             }
         }
     } else {
@@ -501,7 +573,8 @@ void DiagGateway::broadcast_frame_to_tcp(const proto_frame_t &frame,
         payload.assign(s.begin(), s.end());
     }
 
-    std::vector<int> to_disconnect;
+    std::vector<int> to_disconnect_slow;
+    std::vector<int> to_close_err;
     for (auto &kv : tcp_clients_) {
         int cfd = kv.first;
         TcpClient &client = *kv.second;
@@ -532,21 +605,27 @@ void DiagGateway::broadcast_frame_to_tcp(const proto_frame_t &frame,
 
         stats_.tcp_slow_drops += dropped;
         if (act == BackpressureAction::DisconnectClient) {
-            to_disconnect.push_back(cfd);
+            to_disconnect_slow.push_back(cfd);
             continue;
         }
 
         if (payload.size() <= cfg_.max_client_queue_bytes &&
-            client.queued_bytes + payload.size() <= cfg_.max_client_queue_bytes) {
+            client.queued_bytes <= cfg_.max_client_queue_bytes - payload.size()) {
             client.queued_bytes += payload.size();
             client.tx_queue.push_back(payload);
             ++stats_.tcp_frames_broadcast;
-            flush_tcp_client(cfd);
+            // Defer erase until AFTER range-for finishes so tcp_clients_ iterator is NEVER invalidated!
+            if (!flush_tcp_client(cfd, /*defer_close=*/true)) {
+                to_close_err.push_back(cfd);
+            }
         }
     }
 
-    for (int cfd : to_disconnect) {
+    for (int cfd : to_disconnect_slow) {
         close_tcp_client(cfd, true);
+    }
+    for (int cfd : to_close_err) {
+        close_tcp_client(cfd, false);
     }
 }
 
@@ -561,7 +640,19 @@ void DiagGateway::on_tcp_accept() {
         if (cfd < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if ((errno == EMFILE || errno == ENFILE) && idle_fd_.valid()) {
+                idle_fd_.reset();
+                int drop_fd = ::accept4(tcp_listen_fd_.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (drop_fd >= 0) ::close(drop_fd);
+                idle_fd_.reset(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+                ++stats_.tcp_clients_rejected;
+            }
             break;
+        }
+        if (cfg_.max_tcp_clients > 0 && tcp_clients_.size() >= cfg_.max_tcp_clients) {
+            ::close(cfd);
+            ++stats_.tcp_clients_rejected;
+            continue;
         }
         int nodelay = 1;
         (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
@@ -607,9 +698,9 @@ void DiagGateway::on_tcp_client_events(int client_fd, uint32_t events) {
     }
 }
 
-void DiagGateway::flush_tcp_client(int client_fd) {
+bool DiagGateway::flush_tcp_client(int client_fd, bool defer_close) {
     auto it = tcp_clients_.find(client_fd);
-    if (it == tcp_clients_.end()) return;
+    if (it == tcp_clients_.end()) return false;
     TcpClient &client = *it->second;
 
     while (!client.tx_queue.empty()) {
@@ -633,16 +724,19 @@ void DiagGateway::flush_tcp_client(int client_fd) {
                 (void)reactor_.mod_fd(client_fd, EPOLLIN | EPOLLRDHUP | EPOLLOUT);
                 client.epollout_armed = true;
             }
-            return;
+            return true;
         }
-        close_tcp_client(client_fd, false);
-        return;
+        if (!defer_close) {
+            close_tcp_client(client_fd, false);
+        }
+        return false;
     }
 
     if (client.epollout_armed) {
         (void)reactor_.mod_fd(client_fd, EPOLLIN | EPOLLRDHUP);
         client.epollout_armed = false;
     }
+    return true;
 }
 
 void DiagGateway::close_tcp_client(int client_fd, bool due_to_slow) {
@@ -664,7 +758,19 @@ void DiagGateway::on_ipc_accept() {
         if (cfd < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if ((errno == EMFILE || errno == ENFILE) && idle_fd_.valid()) {
+                idle_fd_.reset();
+                int drop_fd = ::accept4(ipc_listen_fd_.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (drop_fd >= 0) ::close(drop_fd);
+                idle_fd_.reset(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+                ++stats_.ipc_clients_rejected;
+            }
             break;
+        }
+        if (cfg_.max_ipc_clients > 0 && ipc_clients_.size() >= cfg_.max_ipc_clients) {
+            ::close(cfd);
+            ++stats_.ipc_clients_rejected;
+            continue;
         }
         auto client = std::make_unique<IpcClient>();
         client->fd.reset(cfd);
@@ -683,7 +789,10 @@ void DiagGateway::on_ipc_client_events(int client_fd, uint32_t events) {
     if (it == ipc_clients_.end()) return;
     IpcClient &client = *it->second;
 
-    if (events & EPOLLIN) {
+    // Once a request has been parsed and a reply queued (close_after_flush), stop reading
+    // so half-closed clients (shutdown(SHUT_WR)) still receive their queued reply and
+    // pipelined commands cannot cause unbounded tx_buf growth!
+    if ((events & EPOLLIN) && !client.close_after_flush) {
         char buf[512];
         for (;;) {
             ssize_t n = ::recv(client_fd, buf, sizeof(buf), MSG_DONTWAIT);
@@ -716,6 +825,23 @@ void DiagGateway::on_ipc_client_events(int client_fd, uint32_t events) {
                 continue;
             }
             if (n == 0) {
+                // Support half-closed clients that sent a command without trailing '\n' (e.g. printf STATUS | nc -U)
+                if (!client.rx_buf.empty() && client.tx_buf.empty()) {
+                    std::string cmd = client.rx_buf;
+                    client.rx_buf.clear();
+                    while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == ' ')) {
+                        cmd.pop_back();
+                    }
+                    if (!cmd.empty()) {
+                        bool want_shutdown = false;
+                        std::string reply = process_ipc_command(cmd, &want_shutdown) + "\n";
+                        client.tx_buf.append(reply);
+                        client.close_after_flush = true;
+                        if (want_shutdown) client.shutdown_after_flush = true;
+                        flush_ipc_client(client_fd);
+                        return;
+                    }
+                }
                 close_ipc_client(client_fd, false);
                 return;
             }
@@ -728,10 +854,14 @@ void DiagGateway::on_ipc_client_events(int client_fd, uint32_t events) {
 
     if (events & EPOLLOUT) {
         flush_ipc_client(client_fd);
-        return;
+        if (ipc_clients_.find(client_fd) == ipc_clients_.end()) return;
     }
 
-    if (events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
+    if (events & (EPOLLHUP | EPOLLERR)) {
+        close_ipc_client(client_fd, false);
+        return;
+    }
+    if ((events & EPOLLRDHUP) && !ipc_clients_[client_fd]->close_after_flush) {
         close_ipc_client(client_fd, false);
     }
 }
@@ -753,7 +883,10 @@ void DiagGateway::flush_ipc_client(int client_fd) {
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             if (!client.epollout_armed) {
-                (void)reactor_.mod_fd(client_fd, EPOLLIN | EPOLLRDHUP | EPOLLOUT);
+                uint32_t mask = client.close_after_flush
+                                    ? static_cast<uint32_t>(EPOLLOUT)
+                                    : static_cast<uint32_t>(EPOLLIN | EPOLLRDHUP | EPOLLOUT);
+                (void)reactor_.mod_fd(client_fd, mask);
                 client.epollout_armed = true;
             }
             return;
@@ -763,8 +896,8 @@ void DiagGateway::flush_ipc_client(int client_fd) {
     }
 
     // All reply bytes flushed!
-    bool do_shutdown = client.shutdown_after_flush;
     bool do_close = client.close_after_flush;
+    bool do_shutdown = client.shutdown_after_flush;
     client.tx_buf.clear();
     client.tx_offset = 0;
     if (client.epollout_armed) {
@@ -773,8 +906,7 @@ void DiagGateway::flush_ipc_client(int client_fd) {
     }
     if (do_close) {
         close_ipc_client(client_fd, false);
-    }
-    if (do_shutdown) {
+    } else if (do_shutdown) {
         stop("ipc_shutdown");
     }
 }
@@ -782,11 +914,15 @@ void DiagGateway::flush_ipc_client(int client_fd) {
 void DiagGateway::close_ipc_client(int client_fd, bool due_to_idle) {
     auto it = ipc_clients_.find(client_fd);
     if (it == ipc_clients_.end()) return;
+    bool do_shutdown = it->second->shutdown_after_flush;
     reactor_.del_fd(client_fd);
     ipc_clients_.erase(it);
     stats_.ipc_clients_active = ipc_clients_.size();
     if (due_to_idle) {
         ++stats_.ipc_idle_evictions;
+    }
+    if (do_shutdown) {
+        stop("ipc_shutdown");
     }
 }
 
@@ -805,7 +941,8 @@ std::string DiagGateway::process_ipc_command(const std::string &cmd_line, bool *
         return "{\"ok\":false,\"cmd\":\"QUERY\",\"error\":\"" + json_escape(err) + "\"}";
     }
     if (cmd_line == "RESET_STATS") {
-        proto_parser_init(&parser_);
+        // Zero only statistics counters without disturbing mid-frame serial parser state!
+        std::memset(&parser_.stats, 0, sizeof(parser_.stats));
         stats_.telemetry_frames = 0;
         stats_.query_frames = 0;
         stats_.response_frames = 0;
@@ -813,11 +950,11 @@ std::string DiagGateway::process_ipc_command(const std::string &cmd_line, bool *
         stats_.tcp_frames_broadcast = 0;
         stats_.tcp_slow_drops = 0;
         stats_.rtt_samples_ms.clear();
+        rtt_write_idx_ = 0;
         return "{\"ok\":true,\"cmd\":\"RESET_STATS\"}";
     }
     if (cmd_line == "SHUTDOWN") {
         if (want_shutdown) *want_shutdown = true;
-        stats_.exit_reason = "ipc_shutdown";
         return "{\"ok\":true,\"cmd\":\"SHUTDOWN\"}";
     }
     return "{\"ok\":false,\"error\":\"unknown_command\",\"supported\":[\"STATUS\",\"QUERY\",\"RESET_STATS\",\"SHUTDOWN\"]}";
@@ -899,6 +1036,7 @@ std::string DiagGateway::build_stats_json() const {
         << "\"tcp\":{"
         << "\"clients_total\":" << stats_.tcp_clients_total << ","
         << "\"clients_active\":" << stats_.tcp_clients_active << ","
+        << "\"clients_rejected\":" << stats_.tcp_clients_rejected << ","
         << "\"frames_broadcast\":" << stats_.tcp_frames_broadcast << ","
         << "\"bytes_sent\":" << stats_.tcp_bytes_sent << ","
         << "\"slow_drops\":" << stats_.tcp_slow_drops << ","
@@ -907,6 +1045,7 @@ std::string DiagGateway::build_stats_json() const {
         << "\"ipc\":{"
         << "\"commands_served\":" << stats_.ipc_commands_served << ","
         << "\"clients_active\":" << stats_.ipc_clients_active << ","
+        << "\"clients_rejected\":" << stats_.ipc_clients_rejected << ","
         << "\"idle_evictions\":" << stats_.ipc_idle_evictions
         << "}"
         << "}";

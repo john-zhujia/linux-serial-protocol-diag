@@ -16,8 +16,9 @@ add_library(serial_proto_core STATIC
     proto_txn.c
     proto_diag.c
 )
+set_target_properties(serial_proto_core PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_include_directories(serial_proto_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_compile_options(serial_proto_core PRIVATE -Wall -Wextra -Werror)
+target_compile_options(serial_proto_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 # Upstream-compatible pure C executable (100% compatible with v1 & upstream CLI)
 add_executable(linux-serial-test
@@ -38,6 +39,7 @@ endif()
 
 # v2 C++17 epoll + timerfd + signalfd + TCP + Unix Domain Socket IPC gateway
 if(BUILD_CPP_GATEWAY)
+    find_package(Threads REQUIRED)
     add_library(serial_gateway_core STATIC
         cpp/epoll_reactor.cpp
         cpp/diag_gateway.cpp
@@ -45,7 +47,7 @@ if(BUILD_CPP_GATEWAY)
     target_compile_features(serial_gateway_core PUBLIC cxx_std_17)
     set_target_properties(serial_gateway_core PROPERTIES CXX_EXTENSIONS OFF)
     target_include_directories(serial_gateway_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/cpp")
-    target_link_libraries(serial_gateway_core PUBLIC serial_proto_core rt)
+    target_link_libraries(serial_gateway_core PUBLIC serial_proto_core Threads::Threads rt)
     target_compile_options(serial_gateway_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
     add_executable(serial-diagd cpp/serial_diagd_main.cpp)

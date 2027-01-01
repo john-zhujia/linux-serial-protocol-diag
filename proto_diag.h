@@ -41,7 +41,7 @@ void proto_diag_print_summary(FILE *fp, const proto_diag_report_t *report);
 int proto_diag_write_json(const char *path, const proto_diag_report_t *report);
 
 /* 离线确定性重放原始二进制输入文件：
- * 按 chunk_size（传 0 时默认 64 字节）分块喂入 proto_parser_feed_byte()，
+ * 按 chunk_size（传 0 时默认 4096 字节）分块喂入 proto_parser_feed_byte()，
  * 文件结束时调用 proto_parser_finish() 结算残缺截断帧，并将全部统计写入 report。
  * 成功返回 0，参数错误或 I/O 失败返回 -1。
  */

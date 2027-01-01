@@ -24,7 +24,11 @@ int main(int argc, char **argv) {
         if (a == "-h" || a == "--help") {
             print_usage(argv[0]);
             return 0;
-        } else if (a == "--sock" && i + 1 < argc) {
+        } else if (a == "--sock") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --sock\n";
+                return 1;
+            }
             sock_path = argv[++i];
         } else if (cmd.empty()) {
             cmd = a;
@@ -58,24 +62,42 @@ int main(int argc, char **argv) {
     addr.sun_family = AF_UNIX;
     std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
 
-    if (::connect(conn.get(), reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
+    for (;;) {
+        if (::connect(conn.get(), reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0) {
+            break;
+        }
+        if (errno == EINTR) continue;
         std::cerr << "connect('" << sock_path << "') failed: " << std::strerror(errno) << "\n";
         return 3;
     }
 
     std::string wire = cmd + "\n";
-    if (::send(conn.get(), wire.data(), wire.size(), MSG_NOSIGNAL) < 0) {
+    size_t sent = 0;
+    while (sent < wire.size()) {
+        ssize_t n = ::send(conn.get(), wire.data() + sent, wire.size() - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
         std::cerr << "send() failed: " << std::strerror(errno) << "\n";
         return 4;
     }
 
+    constexpr size_t kMaxRespBytes = 65536u;
     std::string resp;
     char buf[1024];
     for (;;) {
         ssize_t n = ::recv(conn.get(), buf, sizeof(buf), 0);
         if (n > 0) {
-            resp.append(buf, static_cast<size_t>(n));
-            if (resp.find('\n') != std::string::npos) break;
+            size_t prev_len = resp.size();
+            size_t take = static_cast<size_t>(n);
+            if (prev_len + take > kMaxRespBytes) {
+                std::cerr << "recv() response exceeded " << kMaxRespBytes << " bytes\n";
+                return 5;
+            }
+            resp.append(buf, take);
+            if (resp.find('\n', prev_len) != std::string::npos) break;
         } else if (n == 0) {
             break;
         } else if (errno == EINTR) {
@@ -86,8 +108,13 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (resp.empty()) {
+        std::cerr << "recv() got empty response (peer closed)\n";
+        return 5;
+    }
+
     std::cout << resp;
-    if (!resp.empty() && resp.back() != '\n') {
+    if (resp.back() != '\n') {
         std::cout << "\n";
     }
     return 0;

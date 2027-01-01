@@ -9,7 +9,8 @@ Stages:
   4. Slow TCP client backpressure isolation stress test (drop-oldest & disconnect modes)
   5. Live PTY + pty_fault_responder.py + serial-diag-ctl Unix Socket IPC (QUERY/STATUS/SHUTDOWN)
   6. strace -c idle epoll_wait busy-wait check + SIGINT via signalfd graceful exit under ASan/LSan
-  7. ARM64 cross-compilation & ELF verification (auto-discovers user-space Arm GNU toolchain)
+  7. Stalled/half-packet IPC zero-blocking + 16-client fan-out + flock multi-instance & CLI guards
+  8. ARM64 cross-compilation & REAL QEMU aarch64 instruction execution (all 7 unit tests + --replay)
 """
 
 from __future__ import annotations
@@ -461,16 +462,37 @@ def stage7_stalled_ipc_and_16client_fanout() -> None:
 
             dev_fd = os.open(pts_dev, os.O_RDWR | os.O_NOCTTY)
             try:
-                t0 = time.monotonic()
+                # Verify live multi-instance flock protection: 2nd daemon on same --ipc-sock MUST fail cleanly!
+                dup_gw = subprocess.run(
+                    ["./build-asan/serial-diagd", "--port", pts_gw, "--no-tcp", "--ipc-sock", sock_path],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                assert dup_gw.returncode != 0 and "already owns" in dup_gw.stderr, (
+                    f"Expected flock refusal for duplicate daemon, got rc={dup_gw.returncode}, err={dup_gw.stderr}"
+                )
+                # Verify strict CLI numeric bounds guard rejects overflow/invalid arguments
+                bad_cli = subprocess.run(
+                    ["./build/serial-diagd", "--port", pts_gw, "--max-client-queue", "-1"],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                assert bad_cli.returncode == 1, f"Expected --max-client-queue -1 rejection, got {bad_cli.returncode}"
+
                 for seq in range(20):
                     os.write(dev_fd, build_telemetry_frame(seq, 28400 + seq, 1000, 220))
-                # Complete fragmented IPC while stalled_ipc is STILL hanging
+                # Complete fragmented IPC while stalled_ipc is STILL hanging; time ONLY unblocked reply latency
                 time.sleep(0.02)
+                t0 = time.monotonic()
                 frag_ipc.sendall(b"ATUS\n")
                 frag_reply = frag_ipc.recv(4096).decode("utf-8")
                 ipc_ms = (time.monotonic() - t0) * 1000.0
                 assert '"ok":true' in frag_reply, f"Fragmented IPC reply invalid: {frag_reply}"
-                assert ipc_ms < 150.0, f"Stalled IPC blocked gateway ({ipc_ms:.1f}ms)!"
+                assert ipc_ms < 80.0, f"Stalled IPC blocked gateway ({ipc_ms:.1f}ms)!"
 
                 # Verify all 16 TCP clients received all 20 frames (= 320 fanned-out deliveries)
                 for idx, c in enumerate(clients):
@@ -560,7 +582,35 @@ def stage8_arm64_cross_compile_and_qemu() -> None:
         qemu, "-L", sysroot, "build-arm64/linux-serial-test",
         "--replay", "tests/fixtures/03_garbage_badcrc_recover.bin", "--replay-chunk", "3",
     ])
-    print(f"  -> PASS (QEMU aarch64 executed all 7 ARM64 unit test suites + ARM64 --replay cleanly!)")
+    # Also run live ARM64 serial-diagd <-> serial-diag-ctl Unix Socket IPC E2E under QEMU aarch64!
+    socat, pts_gw, _pts_dev = start_socat_pty()
+    with tempfile.TemporaryDirectory() as td:
+        arm_sock = os.path.join(td, "arm64_diagd.sock")
+        arm_gw = subprocess.Popen(
+            [
+                qemu, "-L", sysroot, "build-arm64/serial-diagd",
+                "--port", pts_gw, "--tcp-port", "0", "--ipc-sock", arm_sock,
+            ],
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            wait_gateway_ready(arm_gw)
+            st = json.loads(
+                run_cmd([qemu, "-L", sysroot, "build-arm64/serial-diag-ctl", "--sock", arm_sock, "STATUS"]).stdout
+            )
+            assert st["ok"] is True and st["bound_tcp_port"] > 0
+            run_cmd([qemu, "-L", sysroot, "build-arm64/serial-diag-ctl", "--sock", arm_sock, "SHUTDOWN"])
+            arm_gw.wait(timeout=5)
+            assert arm_gw.returncode == 0
+        finally:
+            if arm_gw.poll() is None:
+                arm_gw.terminate()
+            socat.kill()
+            socat.wait(timeout=3)
+    print(f"  -> PASS (QEMU aarch64 executed all 7 ARM64 unit tests + --replay + live serial-diagd<->ctl IPC!)")
 
 
 def main() -> int:
