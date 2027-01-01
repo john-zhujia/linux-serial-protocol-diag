@@ -1,6 +1,19 @@
-# Linux 设备通信故障复现与协议诊断工具（基于 `linux-serial-test`）
+# Linux 设备通信故障复现、协议诊断工具与 C++17 `epoll`/IPC 守护网关（v1 + v2）
 
-本项目基于上游开源仓库 [`cbrake/linux-serial-test`](https://github.com/cbrake/linux-serial-test)（固定基线 commit `6a28493`，MIT 许可证），在**保持上游默认串口测试模式 100% 兼容**的前提下，扩展了完整的自定义二进制帧协议、非阻塞 I/O、单调时钟请求/应答事务管理、原始流抓取与离线重放、分类 JSON 诊断报告以及自动化 PTY 故障回归链路。
+本项目基于上游开源仓库 [`cbrake/linux-serial-test`](https://github.com/cbrake/linux-serial-test)（固定基线 commit `6a28493`，MIT 许可证），在**保持上游默认串口测试模式 100% 兼容**的前提下，构建了 **「底层纯 C99 零开销协议核（v1）+ 上层现代 C++17 `epoll`/TCP/Unix IPC 守护网关（v2）」** 的双层嵌入式 Linux 架构。
+
+### 核心亮点一览（实测 8 + 8 = 16 阶段全绿）
+
+| 版本 | 核心能力 | 关键实测指标 |
+| --- | --- | --- |
+| **v1 纯 C99 协议与非阻塞诊断核** | 7 字段大端二进制帧 + CRC-16/CCITT-FALSE、5 状态增量解析器（`AA AA 55` 重同步 + EOF 截断收口）、`proto_io` 短写待发缓冲、`CLOCK_MONOTONIC` 单在途事务 + `seq_state[256]`、离线 `--save-raw`/`--replay` 与 JSON 报告 | USB-TTL 真机（`/dev/ttyACM0`）跨 60 次单字节 `read()` 零误报拼齐 4 帧；动态挂摘 `POLLOUT` 使 `strace` 2 s 内 `poll()` 由 **57,250 次（99.83% 耗时）降至 5 次**；6 组 C 单测 + ASan/UBSan 0 告警 |
+| **v2 C++17 `epoll` 守护网关与 ARM64 QEMU** | `UniqueFd` RAII、`EpollReactor`（`epoll` + `timerfd` + `signalfd` + **64 位 generation token 防 ABA 复用**）、Observer 多 TCP 广播（延迟擦除防 UAF）、Strategy 慢客户端隔离、全异步非阻塞 Unix IPC（`flock` 防多实例劫持 + `0600` + 半包/半关闭安全）、`EMFILE` idle-fd 止旋、TTY `VMIN=0` 修复、`systemd`/CI | 800 帧突发快端 **800/800 零丢帧**（慢端精准隔离）；16 路 TCP 并发 `320/320` 正常、卡死 IPC 挂起下另一路半包仅 **`0.4 ms`** 响应；1 s 空闲仅 **7 次 `epoll_wait`**、`SIGINT` **`7–15 ms`** ASan 0 泄漏退出；`104.5 KB` 畸形流 Fuzz 0 崩溃；3 s 稳态 `VmRSS 3.94 MiB` 0 漂移；**QEMU `aarch64` 真实跑通全部 7 组单测、`--replay` 及 `serial-diagd ↔ serial-diag-ctl` IPC** |
+
+```bash
+# 一键全量回归（v2 8 阶段含慢端隔离/Fuzz/ARM64 QEMU + v1 8 阶段）
+python3 tests/run_v2_gateway_regression.py
+python3 tests/run_regression.py
+```
 
 - **协议规范**：[docs/protocol.md](docs/protocol.md)
 - **v1.0 首版与硬件回环证据**：[docs/v1-regression.md](docs/v1-regression.md)
