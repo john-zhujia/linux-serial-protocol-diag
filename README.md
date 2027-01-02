@@ -1,6 +1,45 @@
 # Linux 设备通信故障复现、协议诊断工具与 C++17 `epoll`/IPC 守护网关（v1 + v2）
 
+[![CI (C99 + C++17 + ASan/UBSan + ARM64 QEMU)](https://github.com/john-zhujia/linux-serial-protocol-diag/actions/workflows/ci.yml/badge.svg?branch=feat%2Fprotocol-diag)](https://github.com/john-zhujia/linux-serial-protocol-diag/actions/workflows/ci.yml)
+![Language](https://img.shields.io/badge/Language-ISO_C99_%2B_C%2B%2B17-00599C)
+![Platform](https://img.shields.io/badge/Platform-Linux_x86__64_%7C_ARM64_(QEMU)-2ea44f)
+![Sanitizers](https://img.shields.io/badge/Sanitizers-ASan_%2B_UBSan_Clean-brightgreen)
+![License](https://img.shields.io/badge/License-MIT-blue)
+
 本项目基于上游开源仓库 [`cbrake/linux-serial-test`](https://github.com/cbrake/linux-serial-test)（固定基线 commit `6a28493`，MIT 许可证），在**保持上游默认串口测试模式 100% 兼容**的前提下，构建了 **「底层纯 C99 零开销协议核（v1）+ 上层现代 C++17 `epoll`/TCP/Unix IPC 守护网关（v2）」** 的双层嵌入式 Linux 架构。
+
+### 系统架构与数据流总览（v1 纯 C99 协议核 + v2 C++17 异步网关）
+
+```mermaid
+flowchart LR
+  subgraph HW["物理串口 / PTY 层"]
+    UART["UART / USB-TTL (/dev/ttyACM0)<br/>或 socat PTY 故障注入对端<br/>termios O_NONBLOCK · VMIN=0 修复"]
+  end
+
+  subgraph C99["v1 纯 C99 零依赖协议核 (libserial_proto_core.a)"]
+    PARSER["protocol.c + crc16.c<br/>7字段大端帧 · CRC-16/CCITT-FALSE<br/>5状态增量解析 · AA AA 55 重同步"]
+    TXIO["proto_io.c<br/>短写续发缓冲<br/>EAGAIN / EINTR 恢复"]
+    TXN["proto_txn.c<br/>CLOCK_MONOTONIC 截止时间<br/>单在途 FSM · seq_state[256]"]
+  end
+
+  subgraph CPP17["v2 现代 C++17 单线程 Reactor 守护服务 (serial-diagd)"]
+    REACTOR["EpollReactor (UniqueFd RAII)<br/>epoll + timerfd + signalfd<br/>64-bit generation token 防 ABA<br/>idle_fd 防 EMFILE 死循环"]
+    TCP["Observer 多路 TCP 广播<br/>Strategy 慢客户端背压隔离<br/>(DropOldest / DisconnectSlow)<br/>延迟擦除防迭代器 UAF"]
+    IPC["100% 异步非阻塞 Unix IPC<br/>flock 单实例锁 + chmod 0600<br/>半包拼装 · 4KB 上限 · 空闲超时"]
+  end
+
+  CLI1["v1 诊断工具 (linux-serial-test)<br/>动态挂摘 POLLOUT (57,250→5次)<br/>--save-raw / --replay / JSON 报告"]
+  CLI2["TCP 订阅客户端群<br/>(快端 800/800 零丢帧)"]
+  CTL["控制端 (serial-diag-ctl)<br/>STATUS / QUERY / RESET / SHUTDOWN<br/>(半包 0.4ms 响应)"]
+
+  UART <-->|"字节流收发"| PARSER
+  UART <-->|"非阻塞 write"| TXIO
+  PARSER --> TXN
+  C99 <--> CLI1
+  C99 <-->|"extern C 零开销复用"| REACTOR
+  REACTOR --> TCP --> CLI2
+  REACTOR <--> IPC <--> CTL
+```
 
 ### 核心亮点一览（实测 8 + 8 = 16 阶段全绿）
 
